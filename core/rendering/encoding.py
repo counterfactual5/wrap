@@ -55,6 +55,28 @@ def video_audio_source(spec):
     return None
 
 
+def _mastered_note(result):
+    """What the mastering chain ACHIEVED, not what it aimed for.
+
+    "mastered to -16 LUFS" was an assertion: a chain that quietly missed its
+    target (a source whose dynamic range is wider than the target's, where the
+    true-peak ceiling binds before the loudness does) still printed it, and
+    the author only learned the truth from a red gate. A number the chain
+    measured is the only number worth printing."""
+    if isinstance(result, dict):
+        integrated = result.get("integrated_lufs")
+        mode = result.get("mode")
+    elif isinstance(result, str):
+        from core.audio.mastering import measure_loudness
+        integrated, _ = measure_loudness(result)
+        mode = None
+    else:
+        integrated, mode = None, None
+    if integrated is None:
+        return "mastered to -16 LUFS (unmeasured)"
+    return f"mastered to {integrated:.1f} LUFS (measured{', ' + mode if mode else ''})"
+
+
 def encode_mp4(spec, frames_dir, out_mp4):
     FPS = spec["fps"]
     audio_spec = spec.get("audio")
@@ -117,7 +139,7 @@ def encode_mp4(spec, frames_dir, out_mp4):
         base_af = ",".join(af_parts)
         from core.audio import run_two_pass_loudnorm
         try:
-            run_two_pass_loudnorm(
+            mastered = run_two_pass_loudnorm(
                 input_args + ["-i", clip_audio],
                 "-af",
                 base_af,
@@ -133,7 +155,7 @@ def encode_mp4(spec, frames_dir, out_mp4):
             notes.append(f"playbackRate {rate:g}")
         note = f" ({', '.join(notes)})" if notes else ""
         print(f"audio source: native track of {os.path.basename(clip_audio)}{note} "
-              f"(mastered to -16 LUFS)")
+              f"({_mastered_note(mastered)})")
     elif wants_tts:
         from core.audio import prepare_shot_audio
         audio_file = os.path.join(ROOT, ".tmp", f"{spec['id']}_audio.aac")
@@ -143,11 +165,11 @@ def encode_mp4(spec, frames_dir, out_mp4):
         # "TTS chain (edge-tts + ...)" for every branch, which sent the
         # author looking for a narration that was never synthesized.
         if has_voice and has_bgm:
-            print(f"audio source: voiceover + {bgm_label} bgm (mastered to -16 LUFS)")
+            print(f"audio source: voiceover + {bgm_label} bgm ({_mastered_note(audio_file)})")
         elif has_voice:
-            print("audio source: voiceover only (mastered to -16 LUFS)")
+            print(f"audio source: voiceover only ({_mastered_note(audio_file)})")
         else:
-            print(f"audio source: bgm only ({bgm_label}, mastered to -16 LUFS)")
+            print(f"audio source: bgm only ({bgm_label}, {_mastered_note(audio_file)})")
     else:
         # A silent shot still gets a compliant 44100 Hz stereo silent track.
         # Without one the mp4 carries no audio stream at all, and concat
