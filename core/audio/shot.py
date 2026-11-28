@@ -26,6 +26,52 @@ VOICEOVER_TAIL_TOLERANCE = 0.25
 from core.audio.integrity import verify_audio
 from core.runtime.timeouts import LOCAL_TOOL_TIMEOUT
 
+
+def _leading_silence(path, threshold_db=-60.0, min_dur=0.02):
+    """Seconds of silence before the first audible sample of an audio file.
+
+    A synthesized narration starts with a beat of silence — Edge TTS puts
+    0.21-0.23 s of it in front of every line (measured on this machine).
+    Left in place, the voice enters a shot a fifth of a second AFTER the cut,
+    and every cut that lands on a narrated shot opens with a hole: the
+    full-film seam gate reads it exactly that way — a dip to -103 dBFS that
+    recovers (a "hole", not a fade).
+
+    The narration must start WITH the shot, so the head is trimmed here, and
+    the duration and the clause boundaries move with it.
+
+    The threshold is the DIGITAL SILENCE FLOOR (-60 dB), not a louder one:
+    the tail of the synthesizer's silence is not "quiet" but exactly zero, and
+    a 30 ms run of digital zeros at the head of a shot is itself a seam
+    defect (the full-film digital-gap gate flags it). Trimming to -60 dB
+    removes the zeros as well as the quiet part.
+    """
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", path,
+             "-af", f"silencedetect=n={threshold_db}dB:d={min_dur}", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=LOCAL_TOOL_TIMEOUT)
+    except (subprocess.SubprocessError, OSError):
+        return 0.0
+    err = proc.stderr or ""
+    started_at_head = False
+    for line in err.splitlines():
+        if "silence_start:" in line:
+            try:
+                started_at_head = float(line.split("silence_start:")[1].strip()) <= 0.001
+            except (IndexError, ValueError):
+                return 0.0
+            break
+    if not started_at_head:
+        return 0.0
+    for line in err.splitlines():
+        if "silence_end:" in line:
+            try:
+                return max(0.0, float(line.split("silence_end:")[1].split()[0]))
+            except (IndexError, ValueError):
+                return 0.0
+    return 0.0
+
 # File extensions that mark a declared voiceover/BGM value as a FILE reference
 # rather than narration text. macOS `say` writes .aiff itself, and the
 # pipeline accepts video containers that carry an audio track.
@@ -155,6 +201,26 @@ def prepare_shot_audio(audio_spec, duration_in_frames, fps, out_path, punches=No
                 )
             has_voice = True
 
+        # Trim the synthesizer's leading silence so the narration starts WITH
+        # the shot (see _leading_silence). The measured duration and the
+        # clause boundaries move with the trim, or the truncation gate and
+        # the caption alignment would both measure the wrong thing.
+        voice_head_trim = 0.0
+        if has_voice:
+            voice_head_trim = _leading_silence(tmp_voice)
+            if voice_head_trim > 0.0:
+                raw_voice_dur = max(0.0, raw_voice_dur - voice_head_trim)
+                shifted = []
+                for b in boundaries:
+                    moved = dict(b)
+                    for key in ("start", "end", "offset", "time"):
+                        if isinstance(moved.get(key), (int, float)):
+                            moved[key] = max(0.0, moved[key] - voice_head_trim)
+                    shifted.append(moved)
+                boundaries = shifted
+                print(f"  narration head: trimmed {voice_head_trim:.3f}s of leading "
+                      f"silence so the voice starts with the shot")
+
         # Record speech timing & truncation metadata per shot so S4 can gate against cut-off narration
         clauses = (
             clauses_from_boundaries(voiceover_text, boundaries, raw_voice_dur, fps=fps)
@@ -218,8 +284,10 @@ def prepare_shot_audio(audio_spec, duration_in_frames, fps, out_path, punches=No
                 raise FileNotFoundError(f"BGM file not found: {bgm_type}; built-in music presets were removed")
 
         if has_voice and has_bgm:
+            head_trim = (f"atrim=start={voice_head_trim},asetpts=PTS-STARTPTS,"
+                         if voice_head_trim > 0.0 else "")
             base_fc = (
-                f"[0:a]apad=whole_dur={target_duration}[v];"
+                f"[0:a]{head_trim}apad=whole_dur={target_duration}[v];"
                 f"[1:a]volume={bgm_vol}[b];"
                 f"[v][b]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
             )
@@ -239,7 +307,11 @@ def prepare_shot_audio(audio_spec, duration_in_frames, fps, out_path, punches=No
                 # voice is only as long as the spoken line, `-shortest` in the
                 # compose stage then cuts the video to speech length, and S5's
                 # frame-count check fails against durationInFrames (546 != 564).
-                f"apad=whole_dur={target_duration}",
+                # The head trim comes first, but only when there IS a head to
+                # trim: with nothing to cut the chain stays exactly as it was.
+                (f"atrim=start={voice_head_trim},asetpts=PTS-STARTPTS,"
+                 if voice_head_trim > 0.0 else "")
+                + f"apad=whole_dur={target_duration}",
                 target_duration,
                 out_path,
             )

@@ -200,10 +200,21 @@ class TestNativeAudioMastering(unittest.TestCase):
                                        "loop": False}, frames=30))
         self.assertNotIn("aloop", af)
 
-    def test_05_rate_one_silent_path_is_unchanged(self):
+    def test_05_rate_one_silent_path_adds_no_warp_or_loop(self):
+        """At playbackRate 1 the native track is taken as it is.
+
+        The chain may still carry the short tail fade (the shot's last 40 ms
+        fade out, so that a cut lands on a cross-shot fade instead of a dead
+        stop — it only makes sense over a film-level BGM bed), but it must
+        carry no tempo warp, no loop and no trim."""
         cmd, af = self._master_af(_spec({}))
-        self.assertEqual(af.split(",loudnorm")[0],
-                         "aformat=sample_rates=44100:channel_layouts=stereo")
+        head = af.split(",loudnorm")[0]
+        self.assertTrue(
+            head.startswith("aformat=sample_rates=44100:channel_layouts=stereo"),
+            f"the chain must start with the format conversion: {head}")
+        self.assertNotIn("atempo", head)
+        self.assertNotIn("aloop", head)
+        self.assertNotIn("atrim", head)
 
 
 class _FakeFfmpegWindow:
