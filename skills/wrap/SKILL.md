@@ -193,6 +193,22 @@ writing your first component:
   end-to-end on this repo (spec + component + gates + judge notes). Copy the
   *shape* — props bag, frame math, median-proof motion — never the look.
 
+**A component must carry its own motion, and the two motion gates pull in
+opposite directions.** The `motion` gate counts the share of pixels whose
+luma changed by ≥ 6 (it wants *few pixels, big changes*); ffmpeg's
+`freezedetect` compares the WHOLE frame and calls it frozen while the frame's
+mean difference stays under its noise floor (it wants *many pixels, small
+changes*). A soft gradient drifting across a dark card satisfies NEITHER:
+measured on a real shot, a 160 px gradient edge moving 1 px/frame changes
+each pixel by 0.06 luma, and both gates saw a still frame
+(`changed_pixel_ratio = 0.000000`, "1 frozen segment"). A hard-edged element
+with enough edge length satisfies both: a narrow light beam sweeping the full
+height of the frame drags its edges over ~1,900 px every frame, so the
+`motion` gate sees ~0.2 % of the frame changing by tens of luma and
+`freezedetect` sees a large total difference. Keep the moving element fully
+inside the canvas for the whole shot — a beam that leaves the frame loses
+half its edges, and the gate notices.
+
 ## Modality & Generation: The LLM Decides From Available Tools
 
 The engine ships **no built-in model catalog** and enforces **no predetermined modality**.
@@ -247,6 +263,31 @@ model's single declared value > **explicit error** (before any paid call).
 The connector (`mcode-tools`) is a **transport adapter**, not an autonomous agent.
 A shot that only reuses frozen assets, or that has no media to generate, runs the
 whole pipeline with zero generation capabilities.
+
+### Where capabilities come from — and where they must not
+
+Two authorities, and they answer different questions:
+
+- The **declared catalog** (project `models.json`, or `POSTER_MODELS_JSON` /
+  `POSTER_IMAGE_CAPABILITIES_JSON`) says what the engine will ACCEPT. Read it
+  before choosing any `model` value — it is the shortest answer to "what can
+  this environment actually do?":
+  ```bash
+  cat "$POSTER_ROOT/models.json" 2>/dev/null || echo "${POSTER_MODELS_JSON:-<unset>}"
+  ```
+- The **live connector schema** (`mcode-tools connector tool <name>`) says what
+  the service will DO.
+
+They can disagree, and the safe ceiling is the intersection: a spec that
+declares more than the service accepts fails at the call site with the money
+already spent. Declare the intersection, not the wish.
+
+**No model IDs belong in this skill or in a spec.** A model name is a property
+of one environment's entitlement, not of the engine: the same project must
+also run on an account with a different catalog. Write the capability you need
+(`min_dur`/`max_dur`, `resolutions`, `reference_types`, `audio`) and let the
+environment name the model. The project's `models.json` is where the names
+live — that file is a declaration of THIS environment, not a default.
 
 ## Audio
 
@@ -401,6 +442,44 @@ A named production mode with its own budget shape — see
 chained vs independent shots at Brief time; each chained shot k+1 needs
 shot k's rendered tail as `first_frame`, and the regeneration reserve is
 not optional.
+
+### Long-form production (one film, many shots)
+
+A film is a budget of shots, not a duration. Size it before writing a single
+spec:
+
+| quantity | how it is decided |
+|---|---|
+| shots | target seconds ÷ the shot length you actually want to watch (8–15 s reads well on a phone) |
+| paid calls | the number of layers that GENERATE — one per `video` layer, one per `ai` layer; components and frozen assets are free |
+| wall clock | generated clips come back in parallel, but every shot still renders locally (~10–25 s each) and is judged on its own |
+
+**Generate as little as possible.** A narrated, typographic film can be built
+from project components alone: zero paid calls, and every quote is exactly the
+text you wrote (never let a model type a citation). Spend the budget on the
+shots whose value IS motion, and let the components carry the rest.
+
+**Audio across the cut.** The whole-film gates check the SEAMS, and they
+catch two things a per-shot gate cannot:
+- `seam_audio_hole` — the level dips and recovers at a cut (a hole, not a fade);
+- `seam_digital_gap` — the sound STOPS at a cut for 10–100 ms.
+
+Both come from the same place: a clip's track stops dead at the cut and the
+next shot's narration starts with a quiet attack. The fixes are a
+**film-level** BGM bed (`timeline.bgm` + `timeline.bgmUnderVoice`) and a short
+tail fade on the clip. A bed declared **per shot** is faded in and out per
+shot, which is exactly what creates the gaps — the bed belongs to the
+timeline.
+
+**Segment loudness.** The full-film `loudness_jump` gate compares each shot's
+segment: continuous footage (wind, ambience) measures ~3 LU louder than a
+shot whose voice is sparse, because the pauses between clauses are silent.
+Fill the shot with narration or carry a bed — the reader's reading time
+should not be dead air.
+
+**The work is per shot.** Each shot is its own spec, its own render, its own
+gate and its own judge verdict. A 30-shot film is 30 verdicts and up to 30
+re-renders; budget the time, and render in batches.
 
 ## Authoring orchestration (distinct from engine S1–S5)
 

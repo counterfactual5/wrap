@@ -98,7 +98,7 @@ frame it was asked for: it stays empty, the layer leaves a transparent gap, and 
 composites the gap over the canvas background. The delivered film then has a **black hole**
 in it, with the soundtrack still playing underneath — a viewer sees the picture blink out.
 
-Measured on a real H3 clip (180 frames, one video layer covering the canvas): the first
+Measured on a real generated clip (180 frames, one video layer covering the canvas): the first
 render left gaps at frames 89 and 90, and **the same spec re-rendered produced none**. The
 defect is a race in the renderer, not a property of the spec, so re-running the pipeline is
 not a fix — only a guard is.

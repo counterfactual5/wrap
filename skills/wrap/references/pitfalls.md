@@ -90,3 +90,46 @@ Part of the wrap skill — see skills/wrap/SKILL.md.
     failure before release.
 
 Part of the wrap skill — see skills/wrap/SKILL.md.
+
+18. **A cut can lose its sound, and the whole-film gates are where that
+    shows.** Two independent rows watch the SEAMS, because every per-shot
+    gate can pass while the film still has a hole in it:
+    - `seam_audio_hole` — the level dips and RECOVERS at a cut (a hole, not
+      a fade). Measured on a real 14-shot cut: -22.1 → -103.3 → -22.6 dBFS.
+    - `seam_digital_gap` — the sound STOPS at a cut for 10–100 ms (a clipped
+      sound). The dip row cannot see it: its span is below the dip
+      measurement's floor.
+    Both come from the same place — a clip's track stops dead at the cut and
+    the next shot's narration starts with a quiet attack. The fixes are a
+    film-level BGM bed (`timeline.bgm` + `timeline.bgmUnderVoice`), a short
+    tail fade on the clip, and a narration that starts WITH the shot.
+    A bed declared PER SHOT is faded in and out per shot, which creates the
+    gaps it was meant to fill.
+
+19. **A generated clip's head and tail are not the shot.** Always look at
+    both ends of every generated clip before you build a cut on them:
+    - the model often fades its own audio out over the last ~0.15 s, and that
+      fade lands exactly ON the cut;
+    - the model can also change behaviour partway through. Measured on a
+      real generated clip: the first 5.5 s were a small ember on dry grass
+      (clean); from 6 s the fire "ran away", the flame edges turned
+      blue-purple, and it ended in a ring of glowing dots that read like a
+      string of lights. The usable part was the first half — and the defect
+      was invisible in the per-shot gates (motion and freeze both PASSED).
+    Trim to the clean window (`trim: [start, end]`) and check the last frame
+    of the trimmed clip, not the last frame of the source.
+
+20. **Sparse narration and continuous footage measure different loudness.**
+    The full-film `loudness_jump` gate compares each shot's segment:
+    continuous ambience measured -14.7 LUFS, a shot whose voice is sparse
+    measured -17.2, and the pair failed the ≤ 3 LU bound (4.3). The pauses
+    between clauses are the cause — the reader's reading time is silent.
+    Fill the shot with narration, or carry a bed under the film.
+
+21. **A narration must start WITH the shot.** A synthesizer puts a beat of
+    silence in front of every line (measured: 0.21–0.23 s), so the voice
+    enters a fifth of a second after the cut and every cut that lands on a
+    narrated shot opens with a hole. The engine trims that head — but if you
+    supply your own voiceover file, trim it yourself before declaring it.
+
+Part of the wrap skill — see skills/wrap/SKILL.md.
