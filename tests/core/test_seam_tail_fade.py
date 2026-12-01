@@ -22,6 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__
 sys.path.insert(0, ROOT)
 
 from core.assembly.timeline import (  # noqa: E402
+    AssemblyError,
     TAIL_FADE_SECONDS,
     audio_concat_graph,
     tail_fade_plan,
@@ -71,6 +72,41 @@ class TestTailFadePlan(unittest.TestCase):
     def test_05_next_is_silent_may_stop_before_the_last_shot(self):
         plan = tail_fade_plan([4.0, 4.0], [False], has_bed=False)
         self.assertEqual(plan, [0.0, TAIL_FADE_SECONDS])
+
+    def test_06_a_too_short_successor_list_is_refused_not_guessed(self):
+        """A missing entry would drop a fade without a word.
+
+        Three shots and one successor: the second shot's successor (the
+        third) is unknown, so the fade the second shot owes into a silent
+        third would silently not happen. The level would not dip where it
+        should — and nothing downstream would say so.
+        """
+        with self.assertRaises(AssemblyError):
+            tail_fade_plan([4.0, 4.0, 4.0], [False], has_bed=False)
+
+    def test_07_a_too_long_successor_list_is_refused(self):
+        with self.assertRaises(AssemblyError):
+            tail_fade_plan([4.0, 4.0], [False, False, False], has_bed=False)
+
+    def test_08_both_agreed_lengths_are_accepted(self):
+        """One entry per shot (the last one unused) and one per shot minus
+        the last are both right; anything else is not."""
+        self.assertEqual(tail_fade_plan([4.0, 4.0], [False], has_bed=False),
+                         [0.0, TAIL_FADE_SECONDS])
+        self.assertEqual(tail_fade_plan([4.0, 4.0], [False, False], has_bed=False),
+                         [0.0, TAIL_FADE_SECONDS])
+
+
+class TestTheFadePlanCoversEveryShot(unittest.TestCase):
+    """The join refuses a plan that does not cover every shot."""
+
+    def test_00_a_short_fade_plan_is_refused(self):
+        with self.assertRaises(AssemblyError):
+            audio_concat_graph([4.0, 4.0], [0.0])
+
+    def test_01_a_long_fade_plan_is_refused(self):
+        with self.assertRaises(AssemblyError):
+            audio_concat_graph([4.0], [0.0, 0.04])
 
 
 class TestAudioConcatGraph(unittest.TestCase):

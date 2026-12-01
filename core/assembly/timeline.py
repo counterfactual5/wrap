@@ -10,6 +10,9 @@ codes. What lives here is the part that does not care about the command line:
 * `load_timeline`         load and validate a timeline file
 * `concat_stream_problem` why a set of clips cannot be concatenated
 * `tail_fade_plan`        which shots' tails fade when the film is assembled
+* `timeline_bgm`          the bed the timeline declares, if any
+* `timeline_has_bed`      whether the film carries a bed under its shots
+* `assembly_audio_plan`   the bed and every shot's tail fade, for the film
 * `audio_concat_graph`    the filter graph that joins the shots' audio
 * `gate_full_video`       post-assembly QC on the concatenated film
 
@@ -254,8 +257,19 @@ def tail_fade_plan(shot_seconds, next_is_silent, has_bed):
     whether the shot after shot i is silent by design; it may omit its last
     value, since the last shot has no successor. The last shot's tail is the
     film's end and is always faded, so the film does not stop on a click.
+
+    The successor list's length is a precondition, not something to guess at:
+    a list that is too short would silently DROP the fade a silent successor
+    calls for — the level would not dip at a cut it should, and nothing would
+    say so. So a wrong length is refused here, loudly.
     """
     n = len(shot_seconds)
+    if len(next_is_silent) not in (n - 1, n):
+        raise AssemblyError(
+            f"next_is_silent must hold one entry per shot — the successor of "
+            f"each — so {n - 1} or {n} entries for {n} shots, got "
+            f"{len(next_is_silent)}. A missing entry would drop a fade "
+            f"without a word.")
     plan = []
     for i, seconds in enumerate(shot_seconds):
         last = i == n - 1
@@ -271,13 +285,20 @@ def audio_concat_graph(shot_seconds, fades):
     Each shot with a fade in `fades` ramps down over the last part of its own
     track before the join. Without any fade this is the plain join, so a film
     that needs none renders exactly the graph it always did.
+
+    The fade plan must cover every shot: a shorter plan would leave a shot
+    un-faded where the plan meant it to fade, so the length is refused rather
+    than guessed at.
     """
     n = len(shot_seconds)
+    if len(fades) != n:
+        raise AssemblyError(
+            f"the fade plan must have one entry per shot ({n}), got {len(fades)}.")
     if not any(f > 0 for f in fades):
         return "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[aout]"
     parts = []
     for i, seconds in enumerate(shot_seconds):
-        fade = fades[i] if i < len(fades) else 0.0
+        fade = fades[i]
         if fade > 0:
             start = max(0.0, seconds - fade)
             parts.append(f"[{i}:a]afade=t=out:st={start:.3f}:d={fade:.3f}[a{i}]")
@@ -285,6 +306,50 @@ def audio_concat_graph(shot_seconds, fades):
             parts.append(f"[{i}:a]anull[a{i}]")
     parts.append("".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[aout]")
     return ";".join(parts)
+
+
+def timeline_bgm(tl):
+    """The bed the timeline declares under the whole film, or "" for none.
+
+    `bgm` is the TIMELINE's own field: a file that lies under every shot.
+    The engine's "none" sentinel means "no bed" — the same reading
+    `core.audio.sentinel` gives a shot's own `bgm`.
+    """
+    bgm = (tl.get("bgm") or "").strip() if isinstance(tl.get("bgm"), str) else ""
+    return "" if bgm.lower() == "none" else bgm
+
+
+def timeline_has_bed(tl):
+    """Whether the film carries a bed under its shots."""
+    return bool(timeline_bgm(tl))
+
+
+def assembly_audio_plan(tl, specs, shot_seconds):
+    """The film's audio plan at the seams: the bed, and every shot's tail fade.
+
+    `specs` are the timeline's shot specs in timeline order; `shot_seconds`
+    their lengths, in the same order. The plan belongs to the FILM, so it is
+    derived in one place:
+
+    * `next_is_silent[i]` says whether the shot AFTER shot i is silent by
+      design — hence the specs AFTER the first one (`specs[1:]`);
+    * the bed comes from the timeline's own `bgm`, never from a shot's.
+
+    A misalignment here is the "every seam is a hole" failure: a fade that
+    lands on the wrong shot dips to silence and comes back up at the next
+    cut, which is audible and which the whole-film `seam_audio_hole` gate
+    only finds once the film is rendered.
+    """
+    if len(specs) != len(shot_seconds):
+        raise AssemblyError(
+            f"the plan needs one length per shot: {len(specs)} specs but "
+            f"{len(shot_seconds)} lengths.")
+    from core.audio.shot import shot_is_intentionally_silent
+    next_is_silent = [shot_is_intentionally_silent(spec) for spec in specs[1:]]
+    has_bed = timeline_has_bed(tl)
+    return {"has_bed": has_bed,
+            "next_is_silent": next_is_silent,
+            "fades": tail_fade_plan(shot_seconds, next_is_silent, has_bed)}
 
 
 def _measurement_available(av):

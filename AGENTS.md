@@ -42,7 +42,7 @@ core/
                  模型能力仅由环境变量声明（models.py 默认空目录）
   rendering/     S3 实现：时间轴对齐、抽帧、Remotion 驱动（唯一渲染引擎）、编码
   assembly/      时间线装配领域逻辑（无 argparse / sys.exit）
-  media/         PNG、指纹、几何计算
+  media/         PNG、指纹、几何计算、帧率换算（framerate.py）
   quality/       像素质量测量
   audio/         TTS、母带、字幕计时、镜头混音、同步、音频测量（BGM 仅显式文件）
   rig/           精灵处理、套件、姿态、运动学、几何校验（无动作预设）
@@ -74,6 +74,7 @@ remotion/        TS 渲染引擎：裸画布 + ai/video/component 三层 + 项�
 | 加载规格 / 状态继承 | `core.spec.loader` / `core.spec.state` |
 | 命名 / 关节解析 | `core.spec.naming` / `core.spec.resolution` |
 | PNG / 像素质量 | `core.media.png` / `core.quality.pixels` |
+| 帧率换算（`-r` 不重采样，给出受影响份额） | `core.media.framerate` |
 | 渲染 | `core.rendering` |
 
 可变状态赋值、mock 和 reload 均指向定义模块，不通过根目录门面。

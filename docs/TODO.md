@@ -35,7 +35,7 @@ macOS `say` 一旦挂死，流水线会无限阻塞，没有诊断信息，只�
 `remotion/kinematics.ts` 的 `applyEase` 曾静默回 linear。现已对齐：TS 侧同样抛错，
 并导出 `EASES`（与 `core/spec/constants.py:ANIM_EASES` 同源），词表漂移可被检测。
 
-### gates：跳过的 / 不适用的检查不再记成通过 —— 完成于 `<本次提交>`
+### gates：跳过的 / 不适用的检查不再记成通过 —— 完成于 `2a5fdd0`
 
 两条门禁行曾经对**没有发生过的测量**说"通过"：
 
@@ -49,7 +49,7 @@ macOS `say` 一旦挂死，流水线会无限阻塞，没有诊断信息，只�
 `not_measured_layers`，不再让它们冒充被测过的数字。
 测试：`tests/stages/test_gate_not_measured.py`。
 
-### 背板图层的 opacity 压暗终于进了成片 —— 完成于 `<本次提交>`
+### 背板图层的 opacity 压暗终于进了成片 —— 完成于 `adba822`
 
 Remotion 写出的 PNG 带 alpha 通道，而 S3 把它直接编成 `yuv420p` 时**丢弃了 alpha**：
 背板层淡到 45% 的画面，在成片里是满强度的；只有 opacity 0（元素被整体丢弃）才读作黑。
@@ -57,7 +57,7 @@ Remotion 写出的 PNG 带 alpha 通道，而 S3 把它直接编成 `yuv420p` �
 半透明区域本来就该这么解释 —— 于是"屏幕上是暗的、成片里也是暗的"。
 测试：`tests/stages/test_encode_opacity.py`（在修复前会失败）。
 
-### 资产下载：超时 + 长度校验 —— 完成于 `<本次提交>`
+### 资产下载：超时 + 长度校验 —— 完成于 `39f9365`
 
 `core/generation/images.py` 的 `download_file()` 用 `urllib.request.urlretrieve`：
 **没有超时**（半死的连接可以把整个阶段挂死，且没有任何诊断信息），
@@ -69,7 +69,7 @@ Remotion 写出的 PNG 带 alpha 通道，而 S3 把它直接编成 `yuv420p` �
 超时常量进 `core/runtime/timeouts.py`（`DOWNLOAD_TIMEOUT` / `DOWNLOAD_CHUNK_BYTES`）。
 测试：`tests/core/test_download_integrity.py`。
 
-### 整片黑场门禁不再漏掉短落黑 —— 完成于 `<本次提交>`
+### 整片黑场门禁不再漏掉短落黑 —— 完成于 `03fdf83`
 
 `core/assembly/timeline.py` 的整片黑场检查用 `blackdetect=d=0.2`：**三帧落黑（30fps 下 0.1 s）
 低于这个门槛，压根不会被报出来**，于是 gates 文件写下 `blackdetect: 0, pass`，
@@ -94,7 +94,7 @@ Remotion 写出的 PNG 带 alpha 通道，而 S3 把它直接编成 `yuv420p` �
 
 ---
 
-### `clip_audio` 截断丢末帧 + 底层合成无视 `canvas.bg` —— 完成于 `<本次提交>`
+### `clip_audio` 截断丢末帧 + 底层合成无视 `canvas.bg` —— 完成于 `07fa43a`
 
 1. **`encode_mp4` 丢帧**：`core/rendering/encoding.py` 原先传给两轮 `loudnorm` 的时长被 `round(shot_seconds, 4)` 向下截断（例如 `151 / 30 = 5.033333 s` → `5.0333 s`），经 AAC 1024 采样量化后音频轨比视频少数十微秒，再叠加终端 `-shortest` 导致 ffmpeg 直接砍掉最后一帧视频（151 帧变成 150 帧），而 S4 未检 `nb_frames == durationInFrames`。
    现已在混流阶段通过 `[2:a]apad[a]` 补齐音频尾零再配合 `-shortest`，确保严格由 `[v]`（精确 `durationInFrames` 帧）定界；`core/audio/mastering.py` 在 pass 2 输出前确保父目录存在（修复全新目录无 `.tmp/` 时失败）；`core/audio/metrics.py` 一并探测 `nb_frames`，`stages/04_gate.py` 新增 `video_frame_count` 门禁。
@@ -102,7 +102,7 @@ Remotion 写出的 PNG 带 alpha 通道，而 S3 把它直接编成 `yuv420p` �
 3. **接缝音频空洞与单位**：`core/assembly/timeline.py` 的 `_seam_audio_hole_detail` 改用单次 PCM 解码 + `250ms` 滑动窗同时扫描切点前/中/后（`[cut-0.45s, cut+0.45s]`），抓出此前漏检的“镜头 1 尾端空洞”并避免长窗平均稀释；修正 `black_with_sound` 将短窗 RMS 错标成 `LUFS` 的文本问题（改回 `dBFS`）。
 测试：`tests/stages/test_encode_opacity.py`、`tests/stages/test_compose_video_sync.py`、`tests/core/test_seam_audio_hole.py`、`tests/core/test_black_gate_sensitivity.py`、`tests/core/test_audio_gate_honesty.py`。
 
-### 帧序列像素格式混排 → 编码随机丢帧，成片与帧母版失去绑定 —— 完成于 `<本次提交>`
+### 帧序列像素格式混排 → 编码随机丢帧，成片与帧母版失去绑定 —— 完成于 `bbd0e89`
 
 **问题**（wrap-exp-02 终版独立评审 M1 实测）：Remotion 只给**带透明度**的帧写 alpha 通道，
 其余帧写 RGB —— 于是一个镜头的帧序列会**混排两种颜色类型**。PNG 解码器在流中间换格式，
@@ -164,7 +164,7 @@ changed to rgba(pc, gbr)` → `rgb24(pc, gbr)`），overlay 的帧同步被重�
 
 ---
 
-### 渲染器漏帧 → 成片出现黑洞 —— 完成于 `<本次提交>`
+### 渲染器漏帧 → 成片出现黑洞 —— 完成于 `03dba32`
 
 Remotion 用 `<video>` 元素画视频层。元素偶尔会**交不出它被要求的那一帧**：元素空着，
 图层留下一块透明缺口，编码器把缺口合成到画布底色上 —— 成片里就是一个**黑洞**，
@@ -222,6 +222,28 @@ Remotion 用 `<video>` 元素画视频层。元素偶尔会**交不出它被要�
 
 新发现的问题记在这里，每条单独一轮、单独提交。
 
+### 帧率探测只信 `r_frame_rate`，VFR 素材可能漏报或误报换算
+
+**问题**：`_video_source_fps`（`stages/02_prepare.py`）取
+`parse_rate(r_frame_rate) or parse_rate(avg_frame_rate)`——优先用 `r_frame_rate`，
+解析不出来才回退 `avg_frame_rate`。但 ffprobe 的 `r_frame_rate` 是**基准帧率**，
+对 VFR（可变帧率）源它不等于素材实际的节奏，而 S2 的换算告警（`core/media/framerate.py`）
+正是用这个数算"多少比例的成片帧是前一帧的复制"。取错了基准，份额就算错了。
+
+**为什么现在没修**：目前手上**没有一个可判对错的 VFR 样本**。
+- 实测本项目全部 9 个素材（`wrap-exp-02/assets`、`wrap-exp-03/assets`）：
+  `r_frame_rate` 与 `avg_frame_rate` **完全相等**（都是 `24/1`），两个取值没有分歧。
+- 实测生成的两段 CFR 片段（`30000/1001` 与 `24000/1001`）：ffprobe 两个速率都**精确**报告，
+  不存在把 29.97 取整成 30 的情况——所以"回退到 avg 会引入取整误差"这个顾虑**不成立**。
+- 也就是说：换不换信源，在**所有能测到的素材上结果完全一样**。在没有真值可比的情况下换，
+  是拿一个猜测换另一个猜测。
+
+**待做**：先造一段**已知 VFR** 的素材（真值 = 已知的帧时间戳序列），
+用它比较两种取值的算术结果，再决定信源；并且在两者不一致时**单独提示**，
+而不是静默选一个。
+
+---
+
 ### `accent_color_ratio` 量的是整幅画面，分不清"图形"与"素材"
 
 **问题**：该指标在**整幅画面**上数匹配色的像素占比，取逐帧**中位数**。当片子的图形元素
@@ -275,15 +297,15 @@ backdrop 身份字符串、由 `anim` 通道求值出的角色 x/y/opacity。
 
 ---
 
-## 已完成（2026-12-01，未提交）
+## 已完成（2026-12-01）
 
-### 片尾淡出被无条件烘进每一镜 → 无配乐床的片子每处接缝都是洞 —— 完成于 `<本次提交>`
+### 片尾淡出被无条件烘进每一镜 → 无配乐床的片子每处接缝都是洞 —— 完成于 `75c300b`
 
 **问题**：`94a146e` 给原生音轨镜头在 encode 阶段加了 40 ms 尾淡出（其注释写明「只有在整片 BGM 床下才成立」），但代码里没有任何条件。实测：`wrap-exp-03` 用当前引擎重渲同一批规格，8.00 s 接缝从 −17.3 → −35.2 → −25.5 dBFS，整片门禁 `seam_audio_hole` 判 1（原成片为 0）——即**同一份规格在 HEAD 上不再可复现**。
 
 **修法**：淡出移到时间线装配阶段（`core/assembly/timeline.py` 的 `tail_fade_plan` / `audio_concat_graph`），只在「整片有 BGM 床」或「下一镜按设计静音」时施加；镜头自己的 encode 不再淡出；最后一片的尾巴总是淡出（片尾不落在咔嗒上）。测试：`tests/core/test_seam_tail_fade.py`（含真实 ffmpeg 端到端：无淡出时接缝连续、有淡出时尾段下降 >10 dB），`tests/stages/test_compose_video_sync.py` 的 test_05 补 `assertNotIn("afade", ...)`。
 
-### 24→30 fps 重编码的重复帧没有任何提示 —— 完成于 `<本次提交>`
+### 24→30 fps 重编码的重复帧没有任何提示 —— 完成于 `75c300b`
 
 **问题**：S2 用 `-r <shot fps>` 把每个片段重编码到镜头帧率；24 fps 素材进 30 fps 镜头时每 5 帧重复 1 帧（1,1,1,2 节奏），镜头运动因此有 6 Hz 抖动，而下游无法把复制帧与真实帧区分（实测：交付成片 360 帧里 72 帧是前一帧的复制）。
 

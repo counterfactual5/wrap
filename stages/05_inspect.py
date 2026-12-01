@@ -59,7 +59,7 @@ def extract_checklist(spec):
             entry = {"id": layer.get("id"), "asset": layer.get("asset")}
             if kind == "video":
                 row = manifest.verified("prepared", f"{spec['id']}/{layer.get('asset')}") or {}
-                for field in ("source_duration", "shot_duration", "upscale"):
+                for field in ("source_duration", "shot_duration", "upscale", "source_fps"):
                     if row.get(field) is not None:
                         entry[field] = row[field]
             checklist[kind + "_assets"].append(entry)

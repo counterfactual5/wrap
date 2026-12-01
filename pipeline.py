@@ -46,6 +46,7 @@ STAGES = os.path.join(ENGINE_ROOT, "stages")
 # siblings — working.
 from core.assembly.timeline import (  # noqa: F401  (re-exported for callers and tests)
     AssemblyError,
+    assembly_audio_plan,
     audio_concat_graph,
     concat_stream_problem,
     extract_frame_asset,
@@ -54,6 +55,7 @@ from core.assembly.timeline import (  # noqa: F401  (re-exported for callers and
     referenced_assets,
     spec_references_asset,
     tail_fade_plan,
+    timeline_bgm,
 )
 from core.assembly.timeline import load_timeline as _load_timeline
 from core.runtime.timeouts import LOCAL_TOOL_TIMEOUT, STAGE_TIMEOUT, run_with_timeout
@@ -301,12 +303,20 @@ def assemble_timeline(tl, out_rel=None):
     # through it — a bed under the whole timeline, or a next shot that is
     # silent. A shot cannot know that while it renders, so the fade is applied
     # here, where the film is joined, and never before.
-    tl_bgm = (tl.get("bgm") or "").strip() if isinstance(tl.get("bgm"), str) else ""
-    has_bed = bool(tl_bgm) and tl_bgm.lower() != "none"
-    from core.audio.shot import shot_is_intentionally_silent
+    # `assembly_audio_plan` derives it: the bed from the timeline's own `bgm`,
+    # and each shot's successor from the shot AFTER it. A successor list read
+    # one shot early or late is the "every seam is a hole" bug, so the
+    # derivation is pinned by tests/pipeline/test_assembly_audio_plan.py.
+    tl_bgm = timeline_bgm(tl)
     shot_seconds = [dur for _, _, dur in segments]
-    next_is_silent = [shot_is_intentionally_silent(spec) for _, spec in specs[1:]]
-    fades = tail_fade_plan(shot_seconds, next_is_silent, has_bed)
+    try:
+        plan = assembly_audio_plan(tl, [spec for _, spec in specs], shot_seconds)
+    except AssemblyError as ex:
+        sys.exit(f"Timeline {tl.get('id', 'sequence')}: {ex}")
+    # The plan is the ONE answer to "does this film carry a bed?": the fades
+    # and the bed branch below must not each derive it on their own.
+    has_bed = plan["has_bed"]
+    fades = plan["fades"]
     for (sid, _, _), fade in zip(segments, fades):
         if fade > 0:
             print(f"  tail fade: {sid} {fade * 1000:.0f} ms")
