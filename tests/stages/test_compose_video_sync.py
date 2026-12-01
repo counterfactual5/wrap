@@ -203,10 +203,12 @@ class TestNativeAudioMastering(unittest.TestCase):
     def test_05_rate_one_silent_path_adds_no_warp_or_loop(self):
         """At playbackRate 1 the native track is taken as it is.
 
-        The chain may still carry the short tail fade (the shot's last 40 ms
-        fade out, so that a cut lands on a cross-shot fade instead of a dead
-        stop — it only makes sense over a film-level BGM bed), but it must
-        carry no tempo warp, no loop and no trim."""
+        It must carry no tempo warp, no loop, no trim — and no tail fade.
+        Whether a shot's last 40 ms may fade depends on the FILM (a bed under
+        the timeline, or a silent next shot), which this stage cannot see;
+        baked into every shot it put a hole at every cut of a film with no
+        bed (measured, caught by the film's own seam gate). The fade is
+        planned where the film is joined: `core.assembly.timeline.tail_fade_plan`."""
         cmd, af = self._master_af(_spec({}))
         head = af.split(",loudnorm")[0]
         self.assertTrue(
@@ -215,6 +217,8 @@ class TestNativeAudioMastering(unittest.TestCase):
         self.assertNotIn("atempo", head)
         self.assertNotIn("aloop", head)
         self.assertNotIn("atrim", head)
+        self.assertNotIn("afade", head,
+                         "a tail fade on the shot's own track is a hole at every cut of a film without a bed")
 
 
 class _FakeFfmpegWindow:

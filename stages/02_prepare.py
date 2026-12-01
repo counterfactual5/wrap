@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from core.runtime import manifest
 from core.quality.pixels import EDGE_KEY_RING, EDGE_KEY_TOL, edge_key_purity, read_rgb
 from core.media.png import read_size, write_png
+from core.media.framerate import format_rate, parse_rate, rate_conversion
 from core.runtime.config import ROOT
 from core.spec.shot import gate_of
 from core.spec.naming import hex_rgb
@@ -85,6 +86,20 @@ def _video_source_info(path):
         except ValueError:
             dur = 0.0
     return w, h, frames, dur
+
+
+def _video_source_fps(path):
+    """The clip's own frame rate (frames per second), or None if unreadable."""
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+         "-of", "json", path],
+        capture_output=True, text=True, timeout=PROBE_TIMEOUT)
+    try:
+        stream = json.loads(res.stdout)["streams"][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    return parse_rate(stream.get("r_frame_rate")) or parse_rate(stream.get("avg_frame_rate"))
 
 
 def main():
@@ -181,6 +196,26 @@ def main():
                       f"the {rw}x{rh} canvas — upscaled x{upscale:.2f}, detail "
                       f"will soften. Generate at a higher resolution "
                       f"(768P/2K) or reduce the canvas.")
+            # The clip's own frame rate vs the shot's. `-r` does not resample
+            # motion: a 24 fps clip in a 30 fps shot has every fifth frame
+            # repeated (a 1,1,1,2 cadence), which reads as a judder on every
+            # camera move — and nothing downstream can tell those copies from
+            # real frames. Say it here, from the two rates, where the cause is.
+            src_fps = _video_source_fps(src)
+            conversion = rate_conversion(src_fps, FPS)
+            rate_note = ""
+            if conversion:
+                duplicates = conversion["kind"] == "duplicate"
+                rate_note = (f" [rate {format_rate(src_fps)} -> {FPS} fps: "
+                             f"{conversion['share']:.1%} "
+                             f"{'of the rendered frames repeat their predecessor' if duplicates else 'of the source frames are never shown'}]")
+                print(f"  {L['asset']}: the clip is {format_rate(src_fps)} fps but "
+                      f"the shot is {FPS} fps — "
+                      f"{conversion['share']:.1%} of the "
+                      f"{'rendered frames will repeat their predecessor' if duplicates else 'source frames will never be shown'} "
+                      f"in an uneven cadence (judder on camera moves). Render the "
+                      f"shot at the clip's own rate (fps: {format_rate(src_fps)}), "
+                      f"or at a whole multiple of it.")
             # The clip vs the shot: a clip shorter than the shot runs out
             # before the shot ends. With loop:true it repeats (fine); with
             # loop:false the tail is frozen. Say which it is, so the S4 hint
@@ -195,11 +230,12 @@ def main():
                               fps=FPS, has_audio=keep_audio,
                               source_size=[src_w, src_h] if src_w else None,
                               upscale=round(upscale, 3) if src_w else None,
+                              source_fps=round(src_fps, 3) if src_fps else None,
                               source_duration=round(src_dur, 3) if src_dur else None,
                               shot_duration=round(shot_seconds, 3),
                               shorter_than_shot=short)
             print(f"prepared {rel} {rw}x{rh} @ {FPS}fps"
-                  f"{' (with native audio)' if keep_audio else ''}{note}")
+                  f"{' (with native audio)' if keep_audio else ''}{note}{rate_note}")
             continue
 
         ai_assets = [L["asset"]]

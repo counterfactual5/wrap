@@ -9,6 +9,8 @@ codes. What lives here is the part that does not care about the command line:
 * `extract_frame_asset`   freeze one frame of a clip as a manifest asset
 * `load_timeline`         load and validate a timeline file
 * `concat_stream_problem` why a set of clips cannot be concatenated
+* `tail_fade_plan`        which shots' tails fade when the film is assembled
+* `audio_concat_graph`    the filter graph that joins the shots' audio
 * `gate_full_video`       post-assembly QC on the concatenated film
 
 No CLI semantics here: no argparse, no sys.exit. A precondition that used to
@@ -215,6 +217,74 @@ def concat_stream_problem(clips):
                 f"same audio source — a video layer with \"muted\": false and "
                 f"audio.voiceover (or vice versa) — before assembling.")
     return None
+
+
+# A shot's tail fade, applied where the film is assembled (`tail_fade_plan`).
+TAIL_FADE_SECONDS = 0.04
+
+
+def tail_fade_seconds(shot_seconds):
+    """The usable tail fade for a shot of this length.
+
+    Never longer than the shot's last 0.2 s, and 0.0 for a shot too short to
+    carry one.
+    """
+    return min(TAIL_FADE_SECONDS, max(0.0, shot_seconds - 0.2))
+
+
+def tail_fade_plan(shot_seconds, next_is_silent, has_bed):
+    """Per shot, how many seconds of its tail to fade when the film is assembled.
+
+    A shot's last 40 ms may only be faded when something else carries the
+    sound through the cut: a bed under the whole timeline, or nothing at all
+    (the next shot is silent by design, so the level goes down and stays
+    down — that is a fade). When the next shot carries sound and there is no
+    bed, the outgoing track has to run to the cut at full level: a fade there
+    drops to silence and the next shot brings the level back, which is a
+    hole. Measured on a real film with native clip audio and no bed, with the
+    fade baked into every shot: a hole at every cut (-17.3 -> -35.2 ->
+    -25.5 dBFS over 7.940-8.150 s), each one caught by this engine's own
+    `seam_audio_hole` gate.
+
+    The decision therefore belongs to the film, not to the shot: a shot
+    cannot know, when it renders, what will follow it or what will lie under
+    it.
+
+    `shot_seconds` is per shot in timeline order. `next_is_silent[i]` says
+    whether the shot after shot i is silent by design; it may omit its last
+    value, since the last shot has no successor. The last shot's tail is the
+    film's end and is always faded, so the film does not stop on a click.
+    """
+    n = len(shot_seconds)
+    plan = []
+    for i, seconds in enumerate(shot_seconds):
+        last = i == n - 1
+        silent_next = (not last and i < len(next_is_silent)
+                       and bool(next_is_silent[i]))
+        plan.append(round(tail_fade_seconds(seconds), 6) if (last or has_bed or silent_next) else 0.0)
+    return plan
+
+
+def audio_concat_graph(shot_seconds, fades):
+    """The filter graph that joins the shots' audio tracks in order.
+
+    Each shot with a fade in `fades` ramps down over the last part of its own
+    track before the join. Without any fade this is the plain join, so a film
+    that needs none renders exactly the graph it always did.
+    """
+    n = len(shot_seconds)
+    if not any(f > 0 for f in fades):
+        return "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[aout]"
+    parts = []
+    for i, seconds in enumerate(shot_seconds):
+        fade = fades[i] if i < len(fades) else 0.0
+        if fade > 0:
+            start = max(0.0, seconds - fade)
+            parts.append(f"[{i}:a]afade=t=out:st={start:.3f}:d={fade:.3f}[a{i}]")
+        else:
+            parts.append(f"[{i}:a]anull[a{i}]")
+    parts.append("".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[aout]")
+    return ";".join(parts)
 
 
 def _measurement_available(av):

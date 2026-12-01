@@ -137,24 +137,21 @@ def encode_mp4(spec, frames_dir, out_mp4):
                 input_args = ["-stream_loop", "-1"]
 
         base_af = ",".join(af_parts)
-        # A short fade-out on the shot's last moments.
+        # No tail fade on a shot's own track.
         #
-        # Without it the native track STOPS dead at the cut, and the next
-        # shot's narration starts with a quiet attack: the level drops and
-        # recovers, which the full-film seam gate reads as a hole (a "dip and
-        # recover", not a fade). A 40 ms fade puts the level down on BOTH
-        # sides of the cut, which is what a cross-shot fade looks like — and
-        # what the gate deliberately tolerates. It is also what an editor
-        # does: a hard stop on a clip is a click waiting to happen.
+        # A 40 ms fade-out keeps a native track from stopping dead at a cut —
+        # but it only works when something else carries the sound through the
+        # cut: a bed under the whole timeline, or a silent next shot (the level
+        # goes down and stays down, which is a fade). Where the next shot
+        # carries sound and there is no bed, a fade drops the level to
+        # silence and the next shot brings it back: that is a hole. Measured
+        # on a real film with the fade baked into every shot: a hole at every
+        # cut (-17.3 -> -35.2 -> -25.5 dBFS), each caught by the film's own
+        # seam gate.
         #
-        # The fade reaches -inf at its last sample, so it only makes sense
-        # with something underneath it: a film-level BGM bed (mixed at the
-        # concat stage) fills the 40 ms and the cut lands on continuous
-        # sound. Without a bed the fade would trade a hole for a digital gap.
-        fade_out = min(0.04, max(0.0, shot_seconds - 0.2))
-        if fade_out > 0.005:
-            base_af = (base_af + "," if base_af else "") + (
-                f"afade=t=out:st={max(0.0, shot_seconds - fade_out):.3f}:d={fade_out:.3f}")
+        # Whether a shot's tail may fade therefore depends on the FILM, which
+        # this stage cannot see. The decision is made where the film is
+        # assembled: `core.assembly.timeline.tail_fade_plan`.
         from core.audio import run_two_pass_loudnorm
         try:
             mastered = run_two_pass_loudnorm(

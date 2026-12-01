@@ -46,12 +46,14 @@ STAGES = os.path.join(ENGINE_ROOT, "stages")
 # siblings — working.
 from core.assembly.timeline import (  # noqa: F401  (re-exported for callers and tests)
     AssemblyError,
+    audio_concat_graph,
     concat_stream_problem,
     extract_frame_asset,
     gate_full_video,
     missing_assets,
     referenced_assets,
     spec_references_asset,
+    tail_fade_plan,
 )
 from core.assembly.timeline import load_timeline as _load_timeline
 from core.runtime.timeouts import LOCAL_TOOL_TIMEOUT, STAGE_TIMEOUT, run_with_timeout
@@ -295,16 +297,27 @@ def assemble_timeline(tl, out_rel=None):
     audio_inputs = []
     for p in rendered_mp4s:
         audio_inputs += ["-i", p]
-    chains = "".join(f"[{i}:a]" for i in range(len(rendered_mp4s)))
+    # A shot's tail is faded at a cut only when the FILM carries the sound
+    # through it — a bed under the whole timeline, or a next shot that is
+    # silent. A shot cannot know that while it renders, so the fade is applied
+    # here, where the film is joined, and never before.
+    tl_bgm = (tl.get("bgm") or "").strip() if isinstance(tl.get("bgm"), str) else ""
+    has_bed = bool(tl_bgm) and tl_bgm.lower() != "none"
+    from core.audio.shot import shot_is_intentionally_silent
+    shot_seconds = [dur for _, _, dur in segments]
+    next_is_silent = [shot_is_intentionally_silent(spec) for _, spec in specs[1:]]
+    fades = tail_fade_plan(shot_seconds, next_is_silent, has_bed)
+    for (sid, _, _), fade in zip(segments, fades):
+        if fade > 0:
+            print(f"  tail fade: {sid} {fade * 1000:.0f} ms")
     subprocess.run(
         ["ffmpeg", "-v", "error", "-y"] + audio_inputs
-        + ["-filter_complex", f"{chains}concat=n={len(rendered_mp4s)}:v=0:a=1[aout]",
+        + ["-filter_complex", audio_concat_graph(shot_seconds, fades),
            "-map", "[aout]", "-c:a", "aac", "-b:a", "192k",
            "-ar", "44100", "-ac", "2", raw_a_out],
         check=True, timeout=LOCAL_TOOL_TIMEOUT)
 
-    tl_bgm = (tl.get("bgm") or "").strip() if isinstance(tl.get("bgm"), str) else ""
-    if tl_bgm and tl_bgm.lower() != "none":
+    if has_bed:
         from core import audio as _audio
         tl_bgm_wav = os.path.join(ROOT, ".tmp", f"concat_{tl_id}_bgm.wav")
         total_dur = max(0.5, cursor)
