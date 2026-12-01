@@ -279,7 +279,7 @@ def tail_fade_plan(shot_seconds, next_is_silent, has_bed):
     return plan
 
 
-def audio_concat_graph(shot_fades):
+def audio_concat_graph(shot_fades, tracks):
     """The filter graph that joins the shots' audio tracks in order.
 
     `shot_fades` is one `(seconds, fade)` pair per shot, in timeline order:
@@ -289,11 +289,24 @@ def audio_concat_graph(shot_fades):
     the ramp, or push it past the end of a shorter track where the fade
     silently becomes no fade at all.
 
+    `tracks` is how many clips the film joins. The plan must cover every
+    one of them, and that is checked HERE rather than left to ffmpeg,
+    because ffmpeg's own backstop is one-sided: a graph that references
+    fewer tracks than the command feeds it is ACCEPTED (measured: exit 0,
+    empty stderr) and the extra track's audio is silently dropped, while
+    the other direction is refused. A film whose sound is quietly shorter
+    than its picture is exactly the kind of defect that only shows up much
+    later.
+
     Each shot with a fade ramps down over the last part of its own track
     before the join. Without any fade this is the plain join, so a film
     that needs none renders exactly the graph it always did.
     """
     n = len(shot_fades)
+    if n != tracks:
+        raise AssemblyError(
+            f"the fade plan covers {n} shots but the film joins {tracks} "
+            f"clips — the sound would not match the picture.")
     if not any(fade > 0 for _, fade in shot_fades):
         return "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[aout]"
     parts = []

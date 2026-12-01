@@ -233,8 +233,9 @@ class TestEachShotFadesFromItsOwnLength(unittest.TestCase):
                       graph)
         self.assertNotIn(f"[1:a]afade=t=out:st={SECONDS - 0.04:.3f}:d=0.040",
                          graph)
-        self.assertIn(f"[1:a]afade=t=out:st={SHORT_SECONDS - 0.04:.3f}:d=0.040",
-                      graph)
+        self.assertNotIn("[0:a]afade", graph,
+                         "the first shot is followed by an audible one, so that "
+                         f"cut must not fade either: {graph}")
 
     def test_01_a_fading_shot_uses_its_own_length_too(self):
         """The first shot fades into a silent second one — on its own clock."""

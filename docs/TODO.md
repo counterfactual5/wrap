@@ -225,8 +225,11 @@ Remotion 用 `<video>` 元素画视频层。元素偶尔会**交不出它被要�
 ### `concat` 在项目根没有 `.tmp/` 时直接崩（裸 traceback）
 
 **问题**：`pipeline.py concat` 把中间件写进 `ROOT/.tmp/`（`pipeline.py` 的
-`concat_{tl_id}_video.mp4` / `_audio.m4a` / `_raw_audio.m4a`），但**从不创建这个目录**——
-它只在 `pipeline.py clean` 那条路径上被创建过。于是**一个刚拿到项目的目录直接跑 concat 会崩**：
+`concat_{tl_id}_video.mp4` / `_audio.m4a` / `_raw_audio.m4a`），但**这条路径从不创建这个目录**。
+`.tmp/` 是由**别处**创建的：生成侧（`core/generation/images.py:159`、
+`core/generation/connector.py:63`）与账本锁（`core/runtime/manifest.py:45`）；
+`pipeline.py clean`（`pipeline.py:1003-1006`）只**删**不建。
+而 concat 既不生成、也不写账本，于是**一个没跑过生成、也没写过账本锁的项目目录直接跑 concat 会崩**：
 ffmpeg 以 exit 254 退出，`subprocess.run(check=True)` 把它变成一条
 `CalledProcessError` 的裸 traceback，而不是一句「目录不存在」。
 

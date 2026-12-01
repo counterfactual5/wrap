@@ -106,30 +106,52 @@ class TestTheJoinUsesEachShotOwnLength(unittest.TestCase):
     """
 
     def test_00_the_start_comes_from_that_shots_own_length(self):
-        graph = audio_concat_graph([(4.0, 0.04), (1.0, 0.04)])
+        graph = audio_concat_graph([(4.0, 0.04), (1.0, 0.04)], 2)
         self.assertIn("[0:a]afade=t=out:st=3.960:d=0.040", graph)
         self.assertIn("[1:a]afade=t=out:st=0.960:d=0.040", graph)
 
     def test_01_a_shot_with_no_fade_is_left_alone(self):
-        graph = audio_concat_graph([(4.0, 0.0), (1.0, 0.04)])
+        graph = audio_concat_graph([(4.0, 0.0), (1.0, 0.04)], 2)
         self.assertIn("[0:a]anull[a0]", graph)
         self.assertIn("[1:a]afade=t=out:st=0.960:d=0.040", graph)
 
 
+class TestThePlanMustCoverEveryClip(unittest.TestCase):
+    """The plan has to cover every clip the film joins.
+
+    ffmpeg's own backstop is one-sided: a graph that references fewer tracks
+    than the command feeds it is ACCEPTED (exit 0, empty stderr) and the
+    extra track's audio is silently dropped — so the mismatch has to be
+    refused here, where the graph is built.
+    """
+
+    def test_00_a_plan_that_covers_fewer_clips_is_refused(self):
+        with self.assertRaises(AssemblyError):
+            audio_concat_graph([(4.0, 0.0)], 2)
+
+    def test_01_a_plan_that_covers_more_clips_is_refused(self):
+        with self.assertRaises(AssemblyError):
+            audio_concat_graph([(4.0, 0.0), (4.0, 0.0)], 1)
+
+    def test_02_a_plan_that_covers_every_clip_is_accepted(self):
+        self.assertEqual(audio_concat_graph([(4.0, 0.0)], 1),
+                         "[0:a]concat=n=1:v=0:a=1[aout]")
+
+
 class TestAudioConcatGraph(unittest.TestCase):
     def test_00_without_a_fade_it_is_the_plain_join(self):
-        self.assertEqual(audio_concat_graph([(4.0, 0.0), (4.0, 0.0)]),
+        self.assertEqual(audio_concat_graph([(4.0, 0.0), (4.0, 0.0)], 2),
                          "[0:a][1:a]concat=n=2:v=0:a=1[aout]")
 
     def test_01_only_the_planned_shot_is_faded_on_its_own_clock(self):
-        graph = audio_concat_graph([(4.0, 0.0), (6.0, 0.04)])
+        graph = audio_concat_graph([(4.0, 0.0), (6.0, 0.04)], 2)
         self.assertEqual(graph,
                          "[0:a]anull[a0];"
                          "[1:a]afade=t=out:st=5.960:d=0.040[a1];"
                          "[a0][a1]concat=n=2:v=0:a=1[aout]")
 
     def test_02_a_short_shot_fades_from_its_own_length(self):
-        graph = audio_concat_graph([(0.22, 0.02)])
+        graph = audio_concat_graph([(0.22, 0.02)], 1)
         self.assertIn("afade=t=out:st=0.200:d=0.020", graph)
 
 
@@ -144,7 +166,7 @@ class TestTheJoinCarriesThePlan(unittest.TestCase):
                            with_audio=True)
         res = subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-i", a, "-i", b,
-             "-filter_complex", audio_concat_graph(shot_fades),
+             "-filter_complex", audio_concat_graph(shot_fades, 2),
              "-map", "[aout]", "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"],
             stdout=subprocess.PIPE, check=True, timeout=120)
         samples = array.array("f")
