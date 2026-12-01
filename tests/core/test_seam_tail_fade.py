@@ -97,39 +97,46 @@ class TestTailFadePlan(unittest.TestCase):
                          [0.0, TAIL_FADE_SECONDS])
 
 
-class TestTheFadePlanCoversEveryShot(unittest.TestCase):
-    """The join refuses a plan that does not cover every shot."""
+class TestTheJoinUsesEachShotOwnLength(unittest.TestCase):
+    """The fade's start is measured from the END of that shot's own track.
 
-    def test_00_a_short_fade_plan_is_refused(self):
-        with self.assertRaises(AssemblyError):
-            audio_concat_graph([4.0, 4.0], [0.0])
+    The length travels with the fade, so a length belonging to another shot
+    cannot be used: the ramp would land in the wrong place, or past the end
+    of a shorter track, where the fade is silently no fade at all.
+    """
 
-    def test_01_a_long_fade_plan_is_refused(self):
-        with self.assertRaises(AssemblyError):
-            audio_concat_graph([4.0], [0.0, 0.04])
+    def test_00_the_start_comes_from_that_shots_own_length(self):
+        graph = audio_concat_graph([(4.0, 0.04), (1.0, 0.04)])
+        self.assertIn("[0:a]afade=t=out:st=3.960:d=0.040", graph)
+        self.assertIn("[1:a]afade=t=out:st=0.960:d=0.040", graph)
+
+    def test_01_a_shot_with_no_fade_is_left_alone(self):
+        graph = audio_concat_graph([(4.0, 0.0), (1.0, 0.04)])
+        self.assertIn("[0:a]anull[a0]", graph)
+        self.assertIn("[1:a]afade=t=out:st=0.960:d=0.040", graph)
 
 
 class TestAudioConcatGraph(unittest.TestCase):
     def test_00_without_a_fade_it_is_the_plain_join(self):
-        self.assertEqual(audio_concat_graph([4.0, 4.0], [0.0, 0.0]),
+        self.assertEqual(audio_concat_graph([(4.0, 0.0), (4.0, 0.0)]),
                          "[0:a][1:a]concat=n=2:v=0:a=1[aout]")
 
     def test_01_only_the_planned_shot_is_faded_on_its_own_clock(self):
-        graph = audio_concat_graph([4.0, 6.0], [0.0, 0.04])
+        graph = audio_concat_graph([(4.0, 0.0), (6.0, 0.04)])
         self.assertEqual(graph,
                          "[0:a]anull[a0];"
                          "[1:a]afade=t=out:st=5.960:d=0.040[a1];"
                          "[a0][a1]concat=n=2:v=0:a=1[aout]")
 
     def test_02_a_short_shot_fades_from_its_own_length(self):
-        graph = audio_concat_graph([0.22], [0.02])
+        graph = audio_concat_graph([(0.22, 0.02)])
         self.assertIn("afade=t=out:st=0.200:d=0.020", graph)
 
 
 class TestTheJoinCarriesThePlan(unittest.TestCase):
     """End to end with real ffmpeg: two 1 s tone clips joined by the graph."""
 
-    def _joined(self, d, plan):
+    def _joined(self, d, shot_fades):
         from tests.helpers import make_test_clip
         a = make_test_clip(os.path.join(d, "a.mp4"), seconds=1.0, w=64, h=64,
                            with_audio=True)
@@ -137,16 +144,20 @@ class TestTheJoinCarriesThePlan(unittest.TestCase):
                            with_audio=True)
         res = subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-i", a, "-i", b,
-             "-filter_complex", audio_concat_graph([1.0, 1.0], plan),
+             "-filter_complex", audio_concat_graph(shot_fades),
              "-map", "[aout]", "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"],
             stdout=subprocess.PIPE, check=True, timeout=120)
         samples = array.array("f")
         samples.frombytes(res.stdout)
         return samples
 
+    def _plan(self, has_bed):
+        return [(1.0, fade) for fade in
+                tail_fade_plan([1.0, 1.0], [False], has_bed=has_bed)]
+
     def test_00_no_fade_the_cut_is_continuous(self):
         with tempfile.TemporaryDirectory() as d:
-            s = self._joined(d, tail_fade_plan([1.0, 1.0], [False], has_bed=False))
+            s = self._joined(d, self._plan(has_bed=False))
             # Outgoing side, right before the cut, against its own earlier level.
             drop = _rms_db(s, 0.90, 0.96) - _rms_db(s, 0.96, 1.0)
             self.assertLess(drop, 1.5,
@@ -156,7 +167,7 @@ class TestTheJoinCarriesThePlan(unittest.TestCase):
 
     def test_01_with_a_fade_the_tail_ramps_down(self):
         with tempfile.TemporaryDirectory() as d:
-            s = self._joined(d, tail_fade_plan([1.0, 1.0], [False], has_bed=True))
+            s = self._joined(d, self._plan(has_bed=True))
             drop = _rms_db(s, 0.90, 0.96) - _rms_db(s, 0.99, 1.0)
             self.assertGreater(drop, 10.0,
                                f"the planned fade is not in the join (drop {drop:.1f} dB)")

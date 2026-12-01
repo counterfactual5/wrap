@@ -116,8 +116,8 @@ def _check_timeline_bgm_intent(tl, specs):
 
     if "allow_bgm_override_silent" in tl and not isinstance(tl["allow_bgm_override_silent"], bool):
         sys.exit("timeline 'allow_bgm_override_silent' must be a boolean")
-    bgm = (tl.get("bgm") or "").strip() if isinstance(tl.get("bgm"), str) else ""
-    if not bgm or bgm.lower() == "none":
+    bgm = timeline_bgm(tl)
+    if not bgm:
         return
     candidates = [bgm, os.path.join(ROOT, bgm), os.path.join(ROOT, "assets", bgm)]
     found_bgm = next((p for p in candidates if os.path.exists(p)), None)
@@ -307,22 +307,32 @@ def assemble_timeline(tl, out_rel=None):
     # and each shot's successor from the shot AFTER it. A successor list read
     # one shot early or late is the "every seam is a hole" bug, so the
     # derivation is pinned by tests/pipeline/test_assembly_audio_plan.py.
+    # Each shot's own length travels with its own spec, so a length cannot
+    # end up beside another shot's fade.
     tl_bgm = timeline_bgm(tl)
-    shot_seconds = [dur for _, _, dur in segments]
+    if len(specs) != len(segments):
+        sys.exit(f"Timeline {tl.get('id', 'sequence')}: {len(specs)} shot specs "
+                 f"but {len(segments)} rendered shots — they must be the same "
+                 f"shots, in the same order.")
+    shots = [(s_data, dur) for (_, s_data), (_, _, dur) in zip(specs, segments)]
     try:
-        plan = assembly_audio_plan(tl, [spec for _, spec in specs], shot_seconds)
+        plan = assembly_audio_plan(tl, shots)
     except AssemblyError as ex:
         sys.exit(f"Timeline {tl.get('id', 'sequence')}: {ex}")
     # The plan is the ONE answer to "does this film carry a bed?": the fades
     # and the bed branch below must not each derive it on their own.
     has_bed = plan["has_bed"]
-    fades = plan["fades"]
-    for (sid, _, _), fade in zip(segments, fades):
+    shot_fades = plan["shot_fades"]
+    if len(shot_fades) != len(rendered_mp4s):
+        sys.exit(f"Timeline {tl.get('id', 'sequence')}: the audio plan covers "
+                 f"{len(shot_fades)} shots but {len(rendered_mp4s)} clips are "
+                 f"being joined — the film's sound would not match its picture.")
+    for (sid, _, _), (_, fade) in zip(segments, shot_fades):
         if fade > 0:
             print(f"  tail fade: {sid} {fade * 1000:.0f} ms")
     subprocess.run(
         ["ffmpeg", "-v", "error", "-y"] + audio_inputs
-        + ["-filter_complex", audio_concat_graph(shot_seconds, fades),
+        + ["-filter_complex", audio_concat_graph(shot_fades),
            "-map", "[aout]", "-c:a", "aac", "-b:a", "192k",
            "-ar", "44100", "-ac", "2", raw_a_out],
         check=True, timeout=LOCAL_TOOL_TIMEOUT)

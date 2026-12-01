@@ -9,10 +9,18 @@ which is the hole this engine measured on a real film (-17.3 -> -35.2 ->
 -25.5 dBFS over 7.940-8.150 s) and which the whole-film `seam_audio_hole`
 gate only finds once the film has been rendered.
 
+The shots here are deliberately of DIFFERENT lengths. With equal lengths a
+borrowed length is indistinguishable from the right one, so the pairing
+"this shot's length, this shot's fade" would be unguarded: the fade's start
+is measured from the end of that shot's own track, and a length belonging to
+another shot would move the ramp — or push it past the end of a shorter
+track, where the fade is silently no fade at all.
+
 So the wiring is pinned here, at the layer that makes it: these tests drive
 the real assembly (ffmpeg mocked) and read the filter graph it hands to
-ffmpeg. A mis-wired plan — the successors read as `specs[:-1]`, the bed read
-from somewhere else — fails here instead of on a rendered film.
+ffmpeg. A mis-wired plan — the successors read as the shots before, the bed
+read from somewhere else, a length read from another shot — fails here
+instead of on a rendered film.
 """
 import json
 import os
@@ -32,17 +40,21 @@ from tests.helpers import preserve_manifest  # noqa: E402
 FPS = 30
 FRAMES = 150
 SECONDS = FRAMES / FPS
+SHORT_FRAMES = 90
+SHORT_SECONDS = SHORT_FRAMES / FPS
 
 
-def _shot(sid, audible=True):
+def _shot(sid, audible=True, bgm=None, frames=FRAMES):
     """A shot spec: audible (it declares a soundtrack) or silent by design."""
     spec = {"id": sid,
             "canvas": {"w": 1920, "h": 1080},
             "fps": FPS,
-            "durationInFrames": FRAMES,
+            "durationInFrames": frames,
             "layers": []}
     if audible:
         spec["audio"] = {"voiceover": "A line of narration."}
+    if bgm is not None:
+        spec.setdefault("audio", {})["bgm"] = bgm
     return spec
 
 
@@ -142,8 +154,8 @@ class TestTheAssemblyPlanIsWired(unittest.TestCase):
         """The successor decides: a silent next shot turns the cut into a fade.
 
         This is the alignment of the successor list. Read one shot early or
-        late (the successors as `specs[:-1]`, say) and this fade lands on the
-        wrong shot — on a cut where the next shot carries sound, which is
+        late (the successors as the shots before, say) and this fade lands on
+        the wrong shot — on a cut where the next shot carries sound, which is
         exactly the hole.
         """
         graph = self._assemble([_shot("shot-a"), _shot("shot-b", audible=False)])
@@ -169,6 +181,67 @@ class TestTheAssemblyPlanIsWired(unittest.TestCase):
                                tl_extra={"bgm": "none"})
         self.assertNotIn("[0:a]afade", graph,
                          "timeline bgm 'none' is no bed, so the cut must not fade")
+
+    def test_06_a_shot_with_its_own_bgm_does_not_make_a_bed(self):
+        """The bed is the TIMELINE's. A shot that declares its own `audio.bgm`
+        is that shot's business — the fixture has to be such a shot, or the
+        rule is not being tested at all."""
+        graph = self._assemble([_shot("shot-a", bgm="bed.wav"), _shot("shot-b")])
+        self.assertNotIn("[0:a]afade", graph,
+                         "a shot's own bgm must not make a bed for the film")
+        self.assertEqual(graph.count("afade"), 1, f"only the last shot fades: {graph}")
+
+
+class TestEachShotFadesFromItsOwnLength(unittest.TestCase):
+    """A shot's fade starts at the end of that shot's OWN track."""
+
+    def _graph(self, shots):
+        tmp = tempfile.mkdtemp(prefix="wrap-length-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "build"), exist_ok=True)
+        os.makedirs(os.path.join(tmp, ".tmp"), exist_ok=True)
+        timeline_shots = []
+        for spec in shots:
+            path = os.path.join(tmp, f"{spec['id']}.poster.json")
+            with open(path, "w") as f:
+                json.dump(spec, f)
+            with open(os.path.join(tmp, "build", f"{spec['id']}.mp4"), "wb") as f:
+                f.write(b"\0" * 16)
+            timeline_shots.append({"spec": path, "beat": "hook", "reason": "test"})
+        tl = {"id": "length-plan", "shots": timeline_shots}
+        fake = _FakeFfmpeg()
+        with preserve_manifest():
+            with mock.patch.object(pipeline, "ROOT", tmp), \
+                    mock.patch("subprocess.run", fake.run), \
+                    mock.patch.object(pipeline, "gate_full_video", return_value=("", 0)), \
+                    mock.patch("core.audio.integrity.verify_audio", side_effect=lambda p: p), \
+                    mock.patch("core.audio.run_two_pass_loudnorm", side_effect=_fake_loudnorm):
+                pipeline.assemble_timeline(tl, os.path.join("build", "out.mp4"))
+        return fake.graphs[0]
+
+    def test_00_the_last_shot_fades_from_its_own_end(self):
+        """Two shots of different lengths.
+
+        The last shot is the SHORT one, so its ramp must start at the end of
+        a three-second track — not at the end of the five-second track
+        before it, and not past the end of its own track (where the fade
+        would silently be no fade at all).
+        """
+        graph = self._graph([_shot("shot-a", frames=FRAMES),
+                             _shot("shot-b", frames=SHORT_FRAMES)])
+        self.assertIn(f"[1:a]afade=t=out:st={SHORT_SECONDS - 0.04:.3f}:d=0.040",
+                      graph)
+        self.assertNotIn(f"[1:a]afade=t=out:st={SECONDS - 0.04:.3f}:d=0.040",
+                         graph)
+        self.assertIn(f"[1:a]afade=t=out:st={SHORT_SECONDS - 0.04:.3f}:d=0.040",
+                      graph)
+
+    def test_01_a_fading_shot_uses_its_own_length_too(self):
+        """The first shot fades into a silent second one — on its own clock."""
+        graph = self._graph([_shot("shot-a", frames=SHORT_FRAMES),
+                             _shot("shot-b", audible=False, frames=FRAMES)])
+        self.assertIn(f"[0:a]afade=t=out:st={SHORT_SECONDS - 0.04:.3f}:d=0.040",
+                      graph)
 
 
 if __name__ == "__main__":

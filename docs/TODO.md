@@ -222,6 +222,28 @@ Remotion 用 `<video>` 元素画视频层。元素偶尔会**交不出它被要�
 
 新发现的问题记在这里，每条单独一轮、单独提交。
 
+### `concat` 在项目根没有 `.tmp/` 时直接崩（裸 traceback）
+
+**问题**：`pipeline.py concat` 把中间件写进 `ROOT/.tmp/`（`pipeline.py` 的
+`concat_{tl_id}_video.mp4` / `_audio.m4a` / `_raw_audio.m4a`），但**从不创建这个目录**——
+它只在 `pipeline.py clean` 那条路径上被创建过。于是**一个刚拿到项目的目录直接跑 concat 会崩**：
+ffmpeg 以 exit 254 退出，`subprocess.run(check=True)` 把它变成一条
+`CalledProcessError` 的裸 traceback，而不是一句「目录不存在」。
+
+**实测**（复制 `wrap-exp-02` 的 spec/manifest/已渲染镜头到 `/tmp/notmp`，不建 `.tmp/`）：
+`POSTER_ROOT=/tmp/notmp python3 pipeline.py concat --timeline spec/timeline-r2.json`
+→ `subprocess.CalledProcessError: ... ['ffmpeg', ... '-i', '/tmp/notmp/build/concat/factory-day-r2.txt',
+... '-i', '/tmp/notmp/.tmp/concat_factory-day-r2_video.mp4'] returned non-zero exit status 254`。
+
+**为什么现在没修**：这**不属于本轮的范围**（它是第 2 轮评审顺带记下的既有观察，
+来自 `82a35b6`，早于本轮），而本轮的每一处改动都要能被单独评审。按本文件的约定，
+它单独一轮、单独提交。
+
+**待做**：在 concat 路径上 `os.makedirs(os.path.join(ROOT, ".tmp"), exist_ok=True)`，
+并把目录缺失这件事在**调用 ffmpeg 之前**说清楚（缺目录是配置问题，不是 ffmpeg 失败）。
+
+---
+
 ### 帧率探测只信 `r_frame_rate`，VFR 素材可能漏报或误报换算
 
 **问题**：`_video_source_fps`（`stages/02_prepare.py`）取

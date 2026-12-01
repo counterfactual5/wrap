@@ -279,26 +279,25 @@ def tail_fade_plan(shot_seconds, next_is_silent, has_bed):
     return plan
 
 
-def audio_concat_graph(shot_seconds, fades):
+def audio_concat_graph(shot_fades):
     """The filter graph that joins the shots' audio tracks in order.
 
-    Each shot with a fade in `fades` ramps down over the last part of its own
-    track before the join. Without any fade this is the plain join, so a film
-    that needs none renders exactly the graph it always did.
+    `shot_fades` is one `(seconds, fade)` pair per shot, in timeline order:
+    the shot's own length and the shot's own fade, together. The fade's
+    start is measured from the END of that shot's track, so the length has
+    to be that shot's own — a length borrowed from another shot would move
+    the ramp, or push it past the end of a shorter track where the fade
+    silently becomes no fade at all.
 
-    The fade plan must cover every shot: a shorter plan would leave a shot
-    un-faded where the plan meant it to fade, so the length is refused rather
-    than guessed at.
+    Each shot with a fade ramps down over the last part of its own track
+    before the join. Without any fade this is the plain join, so a film
+    that needs none renders exactly the graph it always did.
     """
-    n = len(shot_seconds)
-    if len(fades) != n:
-        raise AssemblyError(
-            f"the fade plan must have one entry per shot ({n}), got {len(fades)}.")
-    if not any(f > 0 for f in fades):
+    n = len(shot_fades)
+    if not any(fade > 0 for _, fade in shot_fades):
         return "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[aout]"
     parts = []
-    for i, seconds in enumerate(shot_seconds):
-        fade = fades[i]
+    for i, (seconds, fade) in enumerate(shot_fades):
         if fade > 0:
             start = max(0.0, seconds - fade)
             parts.append(f"[{i}:a]afade=t=out:st={start:.3f}:d={fade:.3f}[a{i}]")
@@ -312,11 +311,16 @@ def timeline_bgm(tl):
     """The bed the timeline declares under the whole film, or "" for none.
 
     `bgm` is the TIMELINE's own field: a file that lies under every shot.
-    The engine's "none" sentinel means "no bed" — the same reading
-    `core.audio.sentinel` gives a shot's own `bgm`.
+    The engine's "none" sentinel means "no bed" — and that sentinel is read
+    through `core.audio.sentinel`, the one module that is allowed to
+    interpret it. Writing the test out by hand here would make the rule live
+    in two places, and the rule changes.
     """
-    bgm = (tl.get("bgm") or "").strip() if isinstance(tl.get("bgm"), str) else ""
-    return "" if bgm.lower() == "none" else bgm
+    from core.audio.sentinel import is_no_bgm
+    bgm = tl.get("bgm")
+    if not isinstance(bgm, str) or is_no_bgm(bgm):
+        return ""
+    return bgm.strip()
 
 
 def timeline_has_bed(tl):
@@ -324,32 +328,36 @@ def timeline_has_bed(tl):
     return bool(timeline_bgm(tl))
 
 
-def assembly_audio_plan(tl, specs, shot_seconds):
+def assembly_audio_plan(tl, shots):
     """The film's audio plan at the seams: the bed, and every shot's tail fade.
 
-    `specs` are the timeline's shot specs in timeline order; `shot_seconds`
-    their lengths, in the same order. The plan belongs to the FILM, so it is
-    derived in one place:
+    `shots` are the timeline's shots in timeline order, each as
+    `(spec, seconds)` — a shot's own spec and a shot's own length, in ONE
+    list, so a length cannot end up beside another shot's fade. The plan
+    belongs to the FILM, so it is derived in one place:
 
     * `next_is_silent[i]` says whether the shot AFTER shot i is silent by
-      design — hence the specs AFTER the first one (`specs[1:]`);
+      design — hence the shots AFTER the first one (`shots[1:]`);
     * the bed comes from the timeline's own `bgm`, never from a shot's.
 
     A misalignment here is the "every seam is a hole" failure: a fade that
     lands on the wrong shot dips to silence and comes back up at the next
     cut, which is audible and which the whole-film `seam_audio_hole` gate
-    only finds once the film is rendered.
+    only finds once the film is rendered. The same goes for a length: the
+    fade starts at `seconds - fade` INSIDE that shot's own track, so a
+    length belonging to another shot would put the ramp in the wrong place
+    — or past the end of a shorter track, where the fade is silently no
+    fade at all.
     """
-    if len(specs) != len(shot_seconds):
-        raise AssemblyError(
-            f"the plan needs one length per shot: {len(specs)} specs but "
-            f"{len(shot_seconds)} lengths.")
     from core.audio.shot import shot_is_intentionally_silent
-    next_is_silent = [shot_is_intentionally_silent(spec) for spec in specs[1:]]
+    next_is_silent = [shot_is_intentionally_silent(successor[0])
+                      for successor in shots[1:]]
     has_bed = timeline_has_bed(tl)
+    shot_seconds = [seconds for _, seconds in shots]
+    fades = tail_fade_plan(shot_seconds, next_is_silent, has_bed)
     return {"has_bed": has_bed,
             "next_is_silent": next_is_silent,
-            "fades": tail_fade_plan(shot_seconds, next_is_silent, has_bed)}
+            "shot_fades": list(zip(shot_seconds, fades))}
 
 
 def _measurement_available(av):

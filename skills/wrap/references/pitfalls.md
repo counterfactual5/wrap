@@ -101,8 +101,14 @@ Part of the wrap skill — see skills/wrap/SKILL.md.
       measurement's floor.
     Both come from the same place — a clip's track stops dead at the cut and
     the next shot's narration starts with a quiet attack. The fixes are a
-    film-level BGM bed (`timeline.bgm` + `timeline.bgmUnderVoice`), a short
-    tail fade on the clip, and a narration that starts WITH the shot.
+    film-level BGM bed (`timeline.bgm` + `timeline.bgmUnderVoice`), a
+    narration that starts WITH the shot, and — only where something else
+    carries the sound through the cut — a tail fade on the outgoing shot.
+    The engine applies that fade at ASSEMBLY time, and only when the film has
+    a bed under it or the next shot is silent by design; a tail fade baked
+    into a shot's own encode IS the hole (measured on a real film with native
+    clip audio and no bed: -17.3 → -35.2 → -25.5 dBFS at 8.000 s, which the
+    film's own `seam_audio_hole` gate fails).
     A bed declared PER SHOT is faded in and out per shot, which creates the
     gaps it was meant to fill.
 

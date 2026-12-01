@@ -466,10 +466,16 @@ catch two things a per-shot gate cannot:
 
 Both come from the same place: a clip's track stops dead at the cut and the
 next shot's narration starts with a quiet attack. The fixes are a
-**film-level** BGM bed (`timeline.bgm` + `timeline.bgmUnderVoice`) and a short
-tail fade on the clip. A bed declared **per shot** is faded in and out per
-shot, which is exactly what creates the gaps — the bed belongs to the
-timeline.
+**film-level** BGM bed (`timeline.bgm` + `timeline.bgmUnderVoice`), a
+narration that starts WITH the shot, and — only where something else carries
+the sound through the cut — a tail fade on the outgoing shot. The engine
+applies that fade itself, at ASSEMBLY time: it fades a shot's tail only when
+the film has a bed under it, or when the next shot is silent by design.
+Never bake a tail fade into a shot's own encode: with native clip audio and
+no bed, that fade IS the hole (measured on a real film: -17.3 → -35.2 →
+-25.5 dBFS at 8.000 s, and the film's own `seam_audio_hole` gate fails it).
+A bed declared **per shot** is faded in and out per shot, which is exactly
+what creates the gaps — the bed belongs to the timeline.
 
 **Segment loudness.** The full-film `loudness_jump` gate compares each shot's
 segment: continuous footage (wind, ambience) measures ~3 LU louder than a
