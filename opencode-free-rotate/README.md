@@ -12,11 +12,30 @@ OpenCode Go subscription router. Exact behavior must be verified before release.
 
 ## Installation and removal
 
-A one-command package installation is planned but is not yet available. Do not
-run an install command from an unverified source. Installation, virtual model
-registration, selection through `/models`, updates, and removal must be tested
-with an isolated OpenCode environment before publication. Existing default
-models and configuration must not be changed without user consent.
+A one-command package installation is planned but is not yet available as a
+published package. Until then, you can install this development snapshot locally
+with the OpenCode CLI:
+
+```bash
+# Pack the plugin (creates opencode-free-rotate-dev-0.0.0-private.tgz)
+npm pack
+
+# Install the packed plugin into your OpenCode V2 environment
+opencode plugin add ./opencode-free-rotate-dev-0.0.0-private.tgz
+
+# Remove the plugin
+opencode plugin remove ./opencode-free-rotate-dev-0.0.0-private.tgz
+```
+
+Installation, virtual model registration, selection through `/models`, updates,
+and removal must be tested with an isolated OpenCode environment before
+publication. Existing default models and configuration must not be changed without
+user consent.
+
+The packed tarball `opencode-free-rotate-dev-0.0.0-private.tgz` only contains
+the source files listed in `package.json` (`files` array): `src/`, `README.md`,
+`SECURITY.md`, `LICENSE`. Running `npm pack --dry-run` verifies the contents
+only include these safe files.
 
 ## Privacy and costs
 

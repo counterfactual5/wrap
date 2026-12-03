@@ -348,6 +348,7 @@ export default {
           })
         })
         if (skipped) log(`REGISTER_SKIP ${skipped}`)
+        else log(`REGISTER_OK ${cfg.autoModelID}`)
       } catch (e) {
         log(`REGISTER_ERROR ${e?.message ?? e}`)
       }
