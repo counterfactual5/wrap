@@ -31,20 +31,54 @@ export function countTokens(text) {
   return Math.ceil(cjk / 1.5 + (text.length - cjk) / 4)
 }
 
+// 图片/附件按真实数量级估算：3000 字符（约 750 token）远低于实际值，会把
+// 大图请求放过小上下文窗口。取保守上限，宁可提前过滤也不超限。
+const IMAGE_TOKEN_ESTIMATE = 4_000
+const IMAGE_INPUT_TYPES = new Set(["image", "image_url", "input_image", "input_image_url"])
+const TEXT_INPUT_TYPES = new Set(["text", "input_text", "output_text", "tool_call", "tool_result"])
+
+const partMime = (part) =>
+  String(part?.mime ?? part?.mime_type ?? part?.mimeType ?? part?.media_type ?? part?.mediaType ?? "").toLowerCase()
+
+const partIsImage = (part) => {
+  const type = String(part?.type ?? "").toLowerCase()
+  if (IMAGE_INPUT_TYPES.has(type)) return true
+  if (part?.image_url || part?.input_image) return true
+  return partMime(part).startsWith("image/")
+}
+
+// 无法确认是纯文本的附件一律按需要视觉/多模态处理（fail closed）：
+// - type:"file" + image/* 或未知 mime；
+// - 音频/视频/文件引用等已知二进制字段；
+// - 未知 type 但带附件载荷。
+const partNeedsVision = (part) => {
+  if (partIsImage(part)) return true
+  const type = String(part?.type ?? "").toLowerCase()
+  const mime = partMime(part)
+  if (mime && !mime.startsWith("text/")) return true
+  // 文件/附件：只有明确 text/* 才当作纯文本，其余（含 mime 缺失）按需要视觉处理。
+  if (type === "file" || type === "attachment" || type === "input_file") return !mime.startsWith("text/")
+  if (part?.input_audio || part?.audio || part?.input_video || part?.video) return true
+  if (part?.file || part?.file_id || part?.fileId) return true
+  if (type && !TEXT_INPUT_TYPES.has(type) && (part?.url || part?.data || part?.filename || part?.name)) return true
+  return false
+}
+
 export function estimateTokens(messages) {
   let text = ""
+  let attachmentTokens = 0
   for (const msg of messages ?? []) {
     const parts = Array.isArray(msg?.content) ? msg.content : typeof msg?.content === "string" ? [{ type: "text", text: msg.content }] : []
     for (const p of parts) {
       if (typeof p === "string") text += p
       else if (p && typeof p === "object") {
         if (typeof p.text === "string") text += p.text
-        if (p.type === "image_url" || p.type === "image") text += "x".repeat(3000)
+        if (partNeedsVision(p)) attachmentTokens += IMAGE_TOKEN_ESTIMATE
       }
     }
     if (typeof msg?.tool_calls === "string") text += msg.tool_calls
   }
-  return countTokens(text)
+  return countTokens(text) + attachmentTokens
 }
 
 const messageHasImage = (messages) => {
@@ -52,10 +86,7 @@ const messageHasImage = (messages) => {
   for (const msg of messages) {
     const parts = Array.isArray(msg.content) ? msg.content : typeof msg.content === "string" ? [msg.content] : []
     for (const p of parts) {
-      if (p && typeof p === "object") {
-        if (p.type === "image_url" || p.type === "input_image") return true
-        if (p.image_url || p.input_image) return true
-      }
+      if (p && typeof p === "object" && partNeedsVision(p)) return true
     }
   }
   return false
@@ -72,6 +103,16 @@ function parseRetryAfter(value) {
   if (Number.isFinite(secs) && secs > 0) return Date.now() + secs * 1000
   const at = Date.parse(value)
   return Number.isFinite(at) && at > Date.now() ? at : undefined
+}
+
+// 重试事件里的 Retry-After 可能是数字、字符串或 headers 对象。
+function errorRetryAfter(error) {
+  if (!error) return undefined
+  const direct = error.retryAfter ?? error.retry_after
+  if (direct !== undefined && direct !== null) return parseRetryAfter(direct)
+  const headers = error.headers
+  if (headers && typeof headers.get === "function") return parseRetryAfter(headers.get("retry-after"))
+  return undefined
 }
 
 // ---- 卫生层：冷却跨重启持久化 + 会话内存清理 ----
@@ -127,18 +168,64 @@ function writeJsonAtomic(file, data) {
   fs.renameSync(tmp, file)
 }
 
+// 多进程（Warp / 多窗口）共享冷却文件：用目录锁把 read→merge→rename 串行化，
+// 避免两个进程交错读旧值导致丢条目。抢不到锁时限时等待，超时后降级为原来的
+// 尽力合并（不比旧实现更差），过期锁按 mtime 清理以防崩溃残留。
+const LOCK_TRIES = 40
+const LOCK_WAIT_MS = 5
+const LOCK_STALE_MS = 2_000
+const sleepSync = (ms) => {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {}
+}
+function acquireDirLock(dir) {
+  for (let i = 0; i < LOCK_TRIES; i++) {
+    try {
+      fs.mkdirSync(dir)
+      return true
+    } catch (e) {
+      if (e?.code !== "EEXIST") return false
+    }
+    try {
+      if (Date.now() - fs.statSync(dir).mtimeMs > LOCK_STALE_MS) {
+        fs.rmdirSync(dir)
+        continue
+      }
+    } catch {}
+    sleepSync(LOCK_WAIT_MS)
+  }
+  return false
+}
+
 // 先读后合并再原子 rename：多进程各自只追加/延长自己的条目，不会清空别人的冷却。
 export function writeCooldown(file, model, until, reason, now = Date.now()) {
-  const merged = readCooldowns(file, now)
-  const prev = merged.get(model)
-  if (!prev || prev.until < until) merged.set(model, { until, reason })
-  const entries = [...merged.entries()].sort((a, b) => b[1].until - a[1].until).slice(0, MAX_COOLDOWN_ENTRIES)
-  writeJsonAtomic(file, {
-    version: 1,
-    updatedAt: new Date(now).toISOString(),
-    cooldowns: Object.fromEntries(entries),
-  })
-  return new Map(entries)
+  const lock = `${file}.lock`
+  const locked = (() => {
+    try {
+      return acquireDirLock(lock)
+    } catch {
+      return false
+    }
+  })()
+  try {
+    const merged = readCooldowns(file, now)
+    const prev = merged.get(model)
+    if (!prev || prev.until < until) merged.set(model, { until, reason })
+    const entries = [...merged.entries()].sort((a, b) => b[1].until - a[1].until).slice(0, MAX_COOLDOWN_ENTRIES)
+    writeJsonAtomic(file, {
+      version: 1,
+      updatedAt: new Date(now).toISOString(),
+      cooldowns: Object.fromEntries(entries),
+    })
+    return new Map(entries)
+  } finally {
+    if (locked) {
+      try {
+        fs.rmdirSync(lock)
+      } catch {}
+    }
+  }
 }
 
 // 只清理已完成或明显超时的请求；新近仍进行中的请求保留。
@@ -148,9 +235,14 @@ export function sweepMemory({ pending, sticky, assigned }, now = Date.now(), lim
   const stickyTtlMs = limits.stickyTtlMs ?? STICKY_TTL_MS
   const assignedTtlMs = limits.assignedTtlMs ?? ASSIGNED_TTL_MS
   const maxSessions = limits.maxSessions ?? MAX_TRACKED_SESSIONS
-  for (const [key, rec] of pending) {
-    const ttl = rec?.ok ? pendingOkTtlMs : pendingTtlMs
-    if (rec?.done || now - (rec?.at ?? 0) > ttl) pending.delete(key)
+  for (const [key, value] of pending) {
+    const list = Array.isArray(value) ? value : [value]
+    const live = list.filter((rec) => {
+      const ttl = rec?.ok ? pendingOkTtlMs : pendingTtlMs
+      return !(rec?.done || now - (rec?.at ?? 0) > ttl)
+    })
+    if (live.length) pending.set(key, live)
+    else pending.delete(key)
   }
   for (const [key, rec] of sticky) {
     if (!rec || now - (rec.at ?? 0) > stickyTtlMs) sticky.delete(key)
@@ -187,17 +279,15 @@ export default {
     const globalDir = path.join(configHome, "opencode")
     const projectCfg = path.join(projectDir, "free-rotate.json")
     const cfgFile = [projectCfg, path.join(globalDir, "free-rotate.json")].find((f) => fs.existsSync(f))
-    // 日志与冷却绝不写进全局 config 目录：
-    // - 显式 XDG_STATE_HOME 或全局/无配置 → XDG state；
-    // - 仅项目配置且未设 XDG_STATE_HOME → 沿用项目 .opencode（兼容旧行为，仍不碰全局配置）。
-    const xdgState = typeof process.env.XDG_STATE_HOME === "string" && path.isAbsolute(process.env.XDG_STATE_HOME)
+    // 日志与冷却始终写 XDG state（缺失时回退 ~/.local/state），绝不写进全局 config，
+    // 也不写项目 .opencode，避免被误提交进用户仓库。
     const stateDir = path.join(stateHome, "opencode", "free-rotate")
-    const dataDir = xdgState || !cfgFile || cfgFile === path.join(globalDir, "free-rotate.json") ? stateDir : projectDir
+    const dataDir = stateDir
     const logFile = path.join(dataDir, "free-rotate.log")
     const cooldownFile = path.join(dataDir, COOLDOWN_FILE)
     try {
       fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 })
-      if (dataDir === stateDir) fs.chmodSync(dataDir, 0o700)
+      fs.chmodSync(dataDir, 0o700)
       for (const file of [logFile, cooldownFile]) if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
     } catch {}
 
@@ -278,11 +368,13 @@ export default {
         list = Array.isArray(res) ? res : (res?.data ?? res?.models)
       } catch (e) {
         log(`CATALOG_ERROR ${e?.message ?? e}`)
-        return catalog ?? []
+        // 走到这里说明缓存已过期（新鲜缓存在函数开头就返回了）；未知价格的
+        // 陈旧快照不能继续沿用，否则可能把请求发给已收费的模型。
+        return []
       }
       if (!Array.isArray(list)) {
         log("CATALOG_ERROR non-array catalog; using no model")
-        return catalog ?? []
+        return []
       }
       catalog = list
         .filter((m) => isFreeModel(m, cfg.autoModelID, cfg.exclude))
@@ -290,7 +382,11 @@ export default {
           id: m.id,
           context: Number(m.limit?.context) > 0 ? Number(m.limit.context) : null,
           output: Number(m.limit?.output) > 0 ? Number(m.limit.output) : null,
-          vision: (m.capabilities?.input ?? []).some((t) => /image|video|pdf|attachment/i.test(String(t))),
+          // 只有明确声明 image 输入才算 vision；pdf/video/attachment 不能替代。
+          vision: (Array.isArray(m.capabilities?.input) ? m.capabilities.input : []).some((t) => {
+            const v = String(t).toLowerCase()
+            return v === "image" || v.startsWith("image/")
+          }),
         }))
       catalogAt = Date.now()
       log(`CATALOG free=${catalog.length} [${catalog.map((m) => m.id).join(",")}]`)
@@ -320,13 +416,46 @@ export default {
       for (const [model, rec] of cooldown) if (!(rec?.until > now)) cooldown.delete(model)
     }
     const sticky = new Map() // sessionID -> { model, at }
-    const pending = new Map() // `${sessionID}:${kind}` -> { model, done, ok, at }
+    const pending = new Map() // `${sessionID}:${kind}` -> [{ model, reqId, done, ok, at }]
     // 已分配过模型的会话：重试时不探索，确定性选下一个最优
     const assigned = new Map() // sessionID -> 最近一次分配时间
 
+    const pendingKey = (sessionID, kind) => `${sessionID}:${kind ?? "primary"}`
+    const eventRequestID = (event) => {
+      const id = event?.requestID ?? event?.requestId ?? event?.request_id ?? event?.request?.id
+      return typeof id === "string" && id ? id : null
+    }
+    const removePending = (key, rec) => {
+      const list = pending.get(key)
+      if (!list) return
+      const index = list.indexOf(rec)
+      if (index >= 0) list.splice(index, 1)
+      if (!list.length) pending.delete(key)
+    }
+    // 只有拿到可靠请求 id，或该 session/kind 恰好只有一个候选请求时才归因；
+    // 多个候选又无关联 id 时保守返回 ambiguous，宁可不冷却也不误伤别的模型。
+    // response 只匹配仍在等响应的请求；retry 还可匹配已返回成功头、正在流式
+    // 传输中报错的请求（includeOk）。
+    const findPending = (event, key, { includeOk = false } = {}) => {
+      const list = pending.get(key)
+      if (!list?.length) return { rec: null, ambiguous: false }
+      const id = eventRequestID(event)
+      if (id) {
+        const rec = list.find((r) => r.reqId === id && !r.done)
+        return { rec: rec ?? null, ambiguous: false }
+      }
+      const live = list.filter((r) => !r.done && (includeOk || !r.ok))
+      if (live.length === 1) return { rec: live[0], ambiguous: false }
+      return { rec: null, ambiguous: live.length > 1 }
+    }
+
     const eligible = (m, hasImage, need) => {
       if (hasImage && !m.vision) return false
-      if (need && m.context && m.context < need + cfg.contextReserve) return false
+      // 上下文未知（null/0）不能当作无限窗口放行：无法确认装得下就不选。
+      if (need > 0) {
+        if (!(Number(m.context) > 0)) return false
+        if (m.context < need + cfg.contextReserve) return false
+      }
       return true
     }
 
@@ -354,10 +483,9 @@ export default {
         }
         return { ...ok[0], why: first ? "first" : "retry-best" }
       }
-      // 只能在能力符合要求的候选中兜底；没有符合条件的模型时不发送给不兼容的模型。
-      const pool = fits.slice()
-      pool.sort((a, b) => (cooldown.get(a.id)?.until ?? 0) - (cooldown.get(b.id)?.until ?? 0) || rank(a) - rank(b))
-      return pool.length ? { ...pool[0], why: "fallback" } : null
+      // 所有能力符合的模型都在冷却中：失败关闭，保持虚拟模型不动，
+      // 不把请求发给已知冷却/可能已限流的模型（否则会反复撞墙）。
+      return null
     }
 
     const setCooldown = (model, until, reason) => {
@@ -425,7 +553,18 @@ export default {
         headers.delete("content-encoding") // 重写后的 body 是未压缩 JSON
         event.request = new Request(req.url, { method: req.method, headers, body: JSON.stringify(body), signal: req.signal })
 
-        pending.set(`${event.sessionID}:${event.kind}`, { model: choice.id, done: false, ok: false, at: Date.now() })
+        const key = pendingKey(event.sessionID, event.kind)
+        // 新请求开始时丢弃上一轮已成功、仅用于流内 retry 的窗口记录，避免它们
+        // 越积越多导致后续失败无法归因。
+        const list = (pending.get(key) ?? []).filter((r) => !r.done && !r.ok)
+        list.push({
+          model: choice.id,
+          reqId: eventRequestID(event),
+          done: false,
+          ok: false,
+          at: Date.now(),
+        })
+        pending.set(key, list)
         sticky.set(event.sessionID, { model: choice.id, at: Date.now() })
         log(`REQ kind=${event.kind} img=${hasImage} need=${need} -> ${choice.id} (${choice.why})`)
       },
@@ -435,8 +574,17 @@ export default {
     await ctx.session.hook(
       "http.response",
       async (event) => {
-        const rec = pending.get(`${event.sessionID}:${event.kind}`)
-        if (!rec) return
+        const key = pendingKey(event.sessionID, event.kind)
+        const { rec, ambiguous } = findPending(event, key)
+        if (!rec) {
+          if (ambiguous) {
+            // 无法判断这是哪个在途请求的响应：不冷却任何模型，并清掉该键的
+            // 记录，避免陈旧记录让后续请求持续处于“无法归因”状态。
+            pending.delete(key)
+            log(`RESPONSE_AMBIGUOUS kind=${event.kind}; multiple in-flight requests, not cooling any model`)
+          }
+          return
+        }
         const res = event.response
         if (res.ok) {
           rec.ok = true
@@ -445,16 +593,27 @@ export default {
           return
         }
         rec.done = true
+        removePending(key, rec)
         let message = ""
-        try {
-          message = await res.clone().text()
-        } catch {}
-        const freeLimit = res.status === 429 && /FreeUsageLimit/i.test(message)
-        const until = freeLimit
-          ? (parseRetryAfter(res.headers.get("retry-after")) ?? nextUtcMidnight())
-          : Date.now() + cfg.shortCooldownMs
-        setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : `http-${res.status}`)
-        sticky.delete(event.sessionID)
+        if (res.status === 429) {
+          try {
+            message = await res.clone().text()
+          } catch {}
+        }
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"))
+        if (res.status === 429) {
+          const freeLimit = /FreeUsageLimit/i.test(message)
+          const until = freeLimit ? (retryAfter ?? nextUtcMidnight()) : (retryAfter ?? Date.now() + cfg.shortCooldownMs)
+          setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "http-429")
+        } else if (res.status >= 500) {
+          setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${res.status}`)
+        } else {
+          // 4xx（含 400/404/422）通常是请求本身或模型不可用，不是额度问题：
+          // 冷却/轮换只会污染整个免费池，下一次仍会撞同一个错误。
+          log(`RESPONSE_IGNORED status=${res.status} model=${rec.model}; not cooling`)
+        }
+        // 只有粘性仍指向失败的模型时才清除，避免抹掉后到请求的新粘性。
+        if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
       },
       { providerID: "opencode" },
     )
@@ -465,19 +624,27 @@ export default {
         if (event.model.providerID !== "opencode" || event.model.id !== cfg.autoModelID) return
         const e = event.error
         const status = e.status ?? 0
-        const rec = pending.get(`${event.sessionID}:primary`)
+        const key = pendingKey(event.sessionID, event.kind)
+        const { rec, ambiguous } = findPending(event, key, { includeOk: true })
+        if (!rec && ambiguous) pending.delete(key)
         if (rec && !rec.done) {
           rec.done = true
-          const until = status === 429 ? Date.now() + cfg.freeLimitCooldownMs : Date.now() + cfg.shortCooldownMs
-          setCooldown(rec.model, until, status === 429 ? "rate-limit" : `retry-${e.type ?? status}`)
+          removePending(key, rec)
+          if (status === 429) {
+            const until = errorRetryAfter(e) ?? Date.now() + cfg.freeLimitCooldownMs
+            setCooldown(rec.model, until, "rate-limit")
+          } else if (status >= 500) {
+            setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `retry-${e.type ?? status}`)
+          }
+          // 4xx 客户端错误不冷却模型：换模型也修不好坏请求，只会逐次污染整个池。
         }
-        // 重试已经接手：记录用完即弃，粘性到期后由后续请求重新分配。
-        pending.delete(`${event.sessionID}:primary`)
-        sticky.delete(event.sessionID)
-        const limited = status === 429 || status >= 500 || /rate-limit|quota|internal|transport|invalid-request/.test(e.type ?? "")
-        const clientError = status >= 400 && status < 500 && status !== 401
-        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}`)
-        if (limited || clientError) event.decision = { retry: true, delay: cfg.retryDelayMs }
+        // 只有粘性仍指向失败模型时才清除；无可靠归因或多个在途请求时保守不动。
+        if (rec && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
+        // 429/5xx/408/传输错误可重试；不可恢复 4xx（400/404/422/401/403）不盲目轮换。
+        const typeRetryable = /rate-limit|quota|internal|transport|timeout|overloaded|unavailable/i.test(e.type ?? "")
+        const retryable = status === 429 || status === 408 || status >= 500 || (status < 400 && typeRetryable)
+        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${ambiguous ? " (ambiguous)" : ""}`)
+        if (retryable) event.decision = { retry: true, delay: cfg.retryDelayMs }
       },
       { providerID: "opencode" },
     )

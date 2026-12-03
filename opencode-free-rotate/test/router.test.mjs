@@ -16,12 +16,18 @@ const check = (name, cond, extra = "") => {
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "free-rotate-hygiene-"))
 const project = path.join(root, "project")
-const dataDir = path.join(project, ".opencode")
+const projectConfigDir = path.join(project, ".opencode")
+const stateHome = path.join(root, "xdg-state")
+const configHome = path.join(root, "xdg-config")
+const dataDir = path.join(stateHome, "opencode", "free-rotate")
 const fakeHome = path.join(root, "home")
-fs.mkdirSync(dataDir, { recursive: true })
+fs.mkdirSync(projectConfigDir, { recursive: true })
 fs.mkdirSync(path.join(fakeHome, ".config", "opencode"), { recursive: true })
-// 隔离 HOME：即使配置查找回退，也不会碰到真实用户目录。
+fs.mkdirSync(path.join(configHome, "opencode"), { recursive: true })
+// 隔离 HOME 与 XDG：即使配置查找回退，也不会碰到真实用户目录。
 process.env.HOME = fakeHome
+process.env.XDG_CONFIG_HOME = configHome
+process.env.XDG_STATE_HOME = stateHome
 
 const cfg = {
   autoModelID: "free-rotate",
@@ -34,10 +40,10 @@ const cfg = {
   prefer: ["alpha-free", "beta-free", "small-free"],
   exclude: ["excluded-free"],
 }
-fs.writeFileSync(path.join(dataDir, "free-rotate.json"), JSON.stringify(cfg))
+fs.writeFileSync(path.join(projectConfigDir, "free-rotate.json"), JSON.stringify(cfg))
 
 // 用户既有 state 文件的哨兵：插件不得读取/覆盖它。
-const stateFile = path.join(dataDir, "free-rotate.state.json")
+const stateFile = path.join(projectConfigDir, "free-rotate.state.json")
 const stateBefore = JSON.stringify({ models: { "alpha-free": { cooldownUntil: "2999-01-01T00:00:00Z" } }, keep: "user-data" })
 fs.writeFileSync(stateFile, stateBefore)
 
@@ -227,11 +233,11 @@ check("损坏文件: 当作空冷却", readCooldowns(unitFile).size === 0)
 const now = 10_000_000
 const mem = {
   pending: new Map([
-    ["inflight", { model: "a", done: false, at: now - 1_000 }],
-    ["done", { model: "a", done: true, at: now - 1_000 }],
-    ["stale", { model: "a", done: false, at: now - 2 * 60 * 60_000 }],
-    ["ok-fresh", { model: "a", done: false, ok: true, at: now - 60_000 }],
-    ["ok-old", { model: "a", done: false, ok: true, at: now - 6 * 60_000 }],
+    ["inflight", [{ model: "a", done: false, at: now - 1_000 }]],
+    ["done", [{ model: "a", done: true, at: now - 1_000 }]],
+    ["stale", [{ model: "a", done: false, at: now - 2 * 60 * 60_000 }]],
+    ["ok-fresh", [{ model: "a", done: false, ok: true, at: now - 60_000 }]],
+    ["ok-old", [{ model: "a", done: false, ok: true, at: now - 6 * 60_000 }]],
   ]),
   sticky: new Map([
     ["fresh", { model: "a", at: now - 1_000 }],
