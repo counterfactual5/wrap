@@ -105,13 +105,15 @@ function parseRetryAfter(value) {
   return Number.isFinite(at) && at > Date.now() ? at : undefined
 }
 
-// 重试事件里的 Retry-After 可能是数字、字符串或 headers 对象。
+// 重试事件里的 Retry-After 可能是数字、字符串、headers 对象或普通对象。
 function errorRetryAfter(error) {
   if (!error) return undefined
   const direct = error.retryAfter ?? error.retry_after
   if (direct !== undefined && direct !== null) return parseRetryAfter(direct)
   const headers = error.headers
-  if (headers && typeof headers.get === "function") return parseRetryAfter(headers.get("retry-after"))
+  if (!headers) return undefined
+  if (typeof headers.get === "function") return parseRetryAfter(headers.get("retry-after"))
+  if (typeof headers["retry-after"] !== "undefined") return parseRetryAfter(headers["retry-after"])
   return undefined
 }
 
@@ -171,8 +173,8 @@ function writeJsonAtomic(file, data) {
 // 多进程（Warp / 多窗口）共享冷却文件：用目录锁把 read→merge→rename 串行化，
 // 避免两个进程交错读旧值导致丢条目。抢不到锁时限时等待，超时后降级为原来的
 // 尽力合并（不比旧实现更差），过期锁按 mtime 清理以防崩溃残留。
-const LOCK_TRIES = 40
-const LOCK_WAIT_MS = 5
+const LOCK_TRIES = 20
+const LOCK_WAIT_MS = 2
 const LOCK_STALE_MS = 2_000
 const sleepSync = (ms) => {
   try {
@@ -579,9 +581,11 @@ export default {
         const { rec, ambiguous } = findPending(event, key)
         if (!rec) {
           if (ambiguous) {
-            // 无法判断这是哪个在途请求的响应：不冷却任何模型，并清掉该键的
-            // 记录，避免陈旧记录让后续请求持续处于“无法归因”状态。
-            pending.delete(key)
+            // 无法判断这是哪个在途请求的响应：不冷却任何模型；只移除已完成的
+            // 记录，保留仍在途的，让后续失败仍可归因。
+            const live = (pending.get(key) ?? []).filter((r) => !r.done)
+            if (live.length) pending.set(key, live)
+            else pending.delete(key)
             log(`RESPONSE_AMBIGUOUS kind=${event.kind}; multiple in-flight requests, not cooling any model`)
           }
           return
@@ -641,11 +645,17 @@ export default {
         }
         // 只有粘性仍指向失败模型时才清除；无可靠归因或多个在途请求时保守不动。
         if (rec && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
-        // 429/5xx/408/传输错误可重试；不可恢复 4xx（400/404/422/401/403）不盲目轮换。
+        // 429/5xx 可重试；408 给一次重试但同 attempt 不再无限重试（上游自身有上限）；
+        // 不可恢复 4xx（400/404/422/401/403）不盲目轮换。
         const typeRetryable = /rate-limit|quota|internal|transport|timeout|overloaded|unavailable/i.test(e.type ?? "")
-        const retryable = status === 429 || status === 408 || status >= 500 || (status < 400 && typeRetryable)
-        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${ambiguous ? " (ambiguous)" : ""}`)
-        if (retryable) event.decision = { retry: true, delay: cfg.retryDelayMs }
+        const retryable = status === 429 || status >= 500 || (status < 400 && typeRetryable)
+        const status408 = status === 408
+        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${status408 ? " (408 single retry)" : ""}${ambiguous ? " (ambiguous)" : ""}`)
+        if (status408) {
+          // 408 只重试一次：给短冷却既避免无限重试，又不会把模型长期逐出池子。
+          if (rec) setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, "request-timeout")
+          event.decision = { retry: true, delay: cfg.retryDelayMs }
+        } else if (retryable) event.decision = { retry: true, delay: cfg.retryDelayMs }
       },
       { providerID: "opencode" },
     )
