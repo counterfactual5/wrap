@@ -3,6 +3,21 @@
   "version": "0.0.0-private",
   "private": true,
   "type": "module",
+  "description": "Opt-in virtual OpenCode model that rotates only explicitly free models",
+  "license": "MIT",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
   "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test test/router.test.mjs" }
+  "scripts": {
+    "test": "node --test test/router.test.mjs test/registration.test.mjs",
+    "test:registration": "node --test test/registration.test.mjs"
+  }
 }

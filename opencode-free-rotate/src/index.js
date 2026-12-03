@@ -87,6 +87,21 @@ const MAX_TRACKED_SESSIONS = 2_000
 
 const isObject = (v) => v && typeof v === "object" && !Array.isArray(v)
 
+// XDG 目录必须是绝对路径；相对值按规范忽略，避免把状态写进当前工作目录。
+export function resolveXdg(value, fallback) {
+  return typeof value === "string" && path.isAbsolute(value) ? value : fallback
+}
+
+// 日志脱敏：错误信息可能带出 Authorization/key/token，写盘前统一替换并截断。
+export function redactSecrets(value) {
+  return String(value ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[redacted]")
+    .replace(/\b(api[_-]?key|token|secret|password|authorization)(\s*[=:]\s*)[^\s,;"']+/gi, "$1$2[redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted]")
+    .slice(0, 500)
+}
+
 // 读取持久化冷却，丢弃过期/损坏项，按到期时间保留最近的若干条。永不抛错。
 export function readCooldowns(file, now = Date.now()) {
   let raw
@@ -108,7 +123,7 @@ export function readCooldowns(file, now = Date.now()) {
 
 function writeJsonAtomic(file, data) {
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify(data))
+  fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 })
   fs.renameSync(tmp, file)
 }
 
@@ -147,10 +162,16 @@ export function sweepMemory({ pending, sticky, assigned }, now = Date.now(), lim
   while (assigned.size > maxSessions) assigned.delete(assigned.keys().next().value)
 }
 
-const isFree = (m, autoModelID, exclude) =>
+// 只接受 opencode 主目录里的明确零价模型：
+// - providerID 必须精确等于 "opencode"（opencode-go 是订阅渠道，自动排除）
+// - 价签必须同时给出 input/output/cache.read/cache.write，且全部为 0
+// - 任一字段缺失、非数组、空数组或非零都拒绝（绝不当成免费）
+export const isFreeModel = (m, autoModelID, exclude) =>
   m?.providerID === "opencode" &&
+  typeof m.id === "string" &&
+  m.id.length > 0 &&
   m.id !== autoModelID &&
-  m.enabled !== false &&
+  m.enabled === true &&
   m.status === "active" &&
   !exclude.includes(m.id) &&
   Array.isArray(m.cost) &&
@@ -161,13 +182,24 @@ export default {
   id: "local.free-rotate",
   async setup(ctx) {
     const projectDir = path.join(ctx.location.directory, ".opencode")
-    const globalDir = path.join(os.homedir(), ".config", "opencode")
-    const cfgFile = [path.join(projectDir, "free-rotate.json"), path.join(globalDir, "free-rotate.json")].find((f) =>
-      fs.existsSync(f),
-    )
-    const dataDir = cfgFile ? path.dirname(cfgFile) : globalDir
+    const configHome = resolveXdg(process.env.XDG_CONFIG_HOME, path.join(os.homedir(), ".config"))
+    const stateHome = resolveXdg(process.env.XDG_STATE_HOME, path.join(os.homedir(), ".local", "state"))
+    const globalDir = path.join(configHome, "opencode")
+    const projectCfg = path.join(projectDir, "free-rotate.json")
+    const cfgFile = [projectCfg, path.join(globalDir, "free-rotate.json")].find((f) => fs.existsSync(f))
+    // 日志与冷却绝不写进全局 config 目录：
+    // - 显式 XDG_STATE_HOME 或全局/无配置 → XDG state；
+    // - 仅项目配置且未设 XDG_STATE_HOME → 沿用项目 .opencode（兼容旧行为，仍不碰全局配置）。
+    const xdgState = typeof process.env.XDG_STATE_HOME === "string" && path.isAbsolute(process.env.XDG_STATE_HOME)
+    const stateDir = path.join(stateHome, "opencode", "free-rotate")
+    const dataDir = xdgState || !cfgFile || cfgFile === path.join(globalDir, "free-rotate.json") ? stateDir : projectDir
     const logFile = path.join(dataDir, "free-rotate.log")
     const cooldownFile = path.join(dataDir, COOLDOWN_FILE)
+    try {
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+      if (dataDir === stateDir) fs.chmodSync(dataDir, 0o700)
+      for (const file of [logFile, cooldownFile]) if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
+    } catch {}
 
     let userCfg = {}
     if (cfgFile) {
@@ -190,8 +222,45 @@ export default {
 
     const log = (msg) => {
       try {
-        fs.appendFileSync(logFile, `${new Date().toISOString()} pid=${process.pid} ${msg}\n`)
+        // 日志不含请求体、请求头、session ID 或用户配置值；错误信息先脱敏。
+        fs.appendFileSync(logFile, `${new Date().toISOString()} pid=${process.pid} ${redactSecrets(msg)}\n`, { mode: 0o600 })
       } catch {}
+    }
+
+    // Register an opt-in alias only when the provider is available; never alter the default.
+    if (typeof ctx.model?.transform === "function") {
+      let skipped = null
+      try {
+        await ctx.model.transform((editor) => {
+          if (!editor.provider.get("opencode")) {
+            skipped = "provider-unavailable"
+            return
+          }
+          // 绝不把零价虚拟别名覆盖到已存在的真实模型上：否则 hook 失效时可能按真实价计费。
+          if (editor.get("opencode", cfg.autoModelID)) {
+            skipped = "existing-model"
+            return
+          }
+          editor.update("opencode", cfg.autoModelID, (model) => {
+            // 写全 Model.Info 必填字段；价签显式列出全部已知计价字段，避免缺失被当成免费。
+            model.id = cfg.autoModelID
+            model.modelID = cfg.autoModelID
+            model.providerID = "opencode"
+            model.name = "Free Rotate"
+            model.type = "chat"
+            model.capabilities = { tools: true, input: ["text", "image"], output: ["text"] }
+            model.variants = []
+            model.time = { released: 0 }
+            model.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
+            model.status = "active"
+            model.enabled = true
+            model.limit = { context: 200_000, output: 32_000 }
+          })
+        })
+        if (skipped) log(`REGISTER_SKIP ${skipped}`)
+      } catch (e) {
+        log(`REGISTER_ERROR ${e?.message ?? e}`)
+      }
     }
 
     // ---- 免费池：运行时从 OpenCode 模型目录过滤，不再依赖每日同步 ----
@@ -206,13 +275,17 @@ export default {
       let list
       try {
         const res = await ctx.model.list()
-        list = Array.isArray(res) ? res : (res?.data ?? res?.models ?? [])
+        list = Array.isArray(res) ? res : (res?.data ?? res?.models)
       } catch (e) {
         log(`CATALOG_ERROR ${e?.message ?? e}`)
         return catalog ?? []
       }
+      if (!Array.isArray(list)) {
+        log("CATALOG_ERROR non-array catalog; using no model")
+        return catalog ?? []
+      }
       catalog = list
-        .filter((m) => isFree(m, cfg.autoModelID, cfg.exclude))
+        .filter((m) => isFreeModel(m, cfg.autoModelID, cfg.exclude))
         .map((m) => ({
           id: m.id,
           context: Number(m.limit?.context) > 0 ? Number(m.limit.context) : null,
@@ -303,7 +376,7 @@ export default {
     }
 
     log(
-      `loaded: auto=opencode/${cfg.autoModelID} catalog=runtime(ctx.model.list) prefer=[${cfg.prefer.join(",")}] exclude=[${cfg.exclude.join(",")}] explore=${cfg.explore} ctx={reserve:${cfg.contextReserve}t} cooldown={short:${cfg.shortCooldownMs}ms freeLimit:${cfg.freeLimitCooldownMs}ms persisted:${cooldown.size}}`,
+      `loaded: catalog=runtime(ctx.model.list) prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
     )
 
     await ctx.session.hook(
@@ -337,9 +410,7 @@ export default {
         const models = await getFreeModels()
         const choice = pick(models, event.sessionID, hasImage, need)
         if (!choice) {
-          log(
-            `NO_MODEL session=${event.sessionID} kind=${event.kind} img=${hasImage} need=${need} free=${models.length}; leaving ${cfg.autoModelID}`,
-          )
+          log(`NO_MODEL kind=${event.kind} img=${hasImage} need=${need} free=${models.length}; leaving virtual model untouched`)
           return
         }
 
@@ -356,7 +427,7 @@ export default {
 
         pending.set(`${event.sessionID}:${event.kind}`, { model: choice.id, done: false, ok: false, at: Date.now() })
         sticky.set(event.sessionID, { model: choice.id, at: Date.now() })
-        log(`REQ session=${event.sessionID} kind=${event.kind} img=${hasImage} need=${need} -> ${choice.id} (${choice.why})`)
+        log(`REQ kind=${event.kind} img=${hasImage} need=${need} -> ${choice.id} (${choice.why})`)
       },
       { providerID: "opencode" },
     )
@@ -405,7 +476,7 @@ export default {
         sticky.delete(event.sessionID)
         const limited = status === 429 || status >= 500 || /rate-limit|quota|internal|transport|invalid-request/.test(e.type ?? "")
         const clientError = status >= 400 && status < 500 && status !== 401
-        log(`RETRY session=${event.sessionID} attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}`)
+        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}`)
         if (limited || clientError) event.decision = { retry: true, delay: cfg.retryDelayMs }
       },
       { providerID: "opencode" },
