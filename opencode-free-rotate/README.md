@@ -1,0 +1,33 @@
+# OpenCode Free Rotate — release preparation
+
+**Not released. Do not install this snapshot.** This directory is being prepared
+as a standalone OpenCode V2 plugin. The copied `index.js` is a development
+baseline, not an audited or packaged release.
+
+## Intended use
+
+The goal is an opt-in virtual model that selects eligible free OpenCode models,
+keeps a session on a selected model, and handles provider limits. It is not an
+OpenCode Go subscription router. Exact behavior must be verified before release.
+
+## Installation and removal
+
+A one-command package installation is planned but is not yet available. Do not
+run an install command from an unverified source. Installation, virtual model
+registration, selection through `/models`, updates, and removal must be tested
+with an isolated OpenCode environment before publication. Existing default
+models and configuration must not be changed without user consent.
+
+## Privacy and costs
+
+Free models have different provider data policies; prompts and project contents
+may be retained or used for improvement. A failover may send the conversation to
+another model provider. Verify provider terms before sending sensitive content.
+Catalog pricing may be stale or incorrect and cannot guarantee a zero bill.
+See [SECURITY.md](SECURITY.md).
+
+## Development
+
+No verified installable package or complete test suite is present yet. Release
+check: `node test/release-check.mjs`. Passing that check only checks documentation
+and must not be interpreted as a functional or security validation.
