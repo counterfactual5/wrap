@@ -1,58 +1,51 @@
-# OpenCode Free Rotate — release preparation
+# OpenCode Free Rotate — release candidate
 
-**Not released. Do not install this snapshot.** This directory is being prepared
-as a standalone OpenCode V2 plugin. The copied `index.js` is a development
-baseline, not an audited or packaged release.
+**Release candidate, not yet published.** No Git repository or npm package is
+public; distribution commands are documented but unverified against a published
+registry. Local directory installation has been verified against a real
+isolated OpenCode CLI.
 
-## Intended use
+## What it is
 
-The goal is an opt-in virtual model that selects eligible free OpenCode models,
-keeps a session on a selected model, and handles provider limits. It is not an
-OpenCode Go subscription router. Exact behavior must be verified before release.
+An opt-in virtual model `opencode/free-rotate` for OpenCode V2 that selects
+eligible free OpenCode models, keeps a session on its selected model, and
+handles provider limits with cooldowns. It is not an OpenCode Go subscription
+router and never falls back to a paid model.
 
-## Local directory install verified
+## Verified behavior
 
-This directory can be installed locally by placing its `src/` alongside an
-OpenCode V2 CLI and using the OpenCode CLI with an isolated `HOME` and
-`XDG_CONFIG_HOME`/`XDG_STATE_HOME`. No real user configuration, credentials,
-or inference is used or touched. Verification is done with `node --test
-test/install.test.mjs` in an isolated temporary directory.
+- Runtime free-model discovery from OpenCode's live catalog (60s TTL,
+  `model.updated` invalidation). Unknown pricing fails closed: the pool empties
+  rather than routing to a paid model.
+- Vision routing: image requests only go to models with confirmed `image`
+  input; unknown attachment types are treated conservatively.
+- Session stickiness, 429 `Retry-After` cooldowns persisted across restarts,
+  non-recoverable 4xx neither retried nor cooled, all-cooling fails closed.
+- Tested offline in isolated environments (37 unit/integration checks, no real
+  inference).
 
-## Distribution (Git / npm)
-
-A one-command `npm install` or Git distribution is **NOT** published or verified.
-This snapshot is for local development and testing only. Distributing via `npm`
-or Git does not constitute a released package; it has not been through the
-necessary verification steps, and no claim of suitability for production use is
-made.
-
-## Installation and removal
-
-Installation with an isolated OpenCode environment:
+## Install (local directory, verified)
 
 ```bash
-# Pack the plugin (creates opencode-free-rotate-dev-0.0.0-private.tgz)
-npm pack --dry-run
-
-# The packed tarball only contains the source files listed in package.json
-# (files array): src/, README.md, SECURITY.md, LICENSE.
-# Install the packed plugin into your OpenCode V2 environment with an
-# isolated HOME and XDG_CONFIG_HOME/XDG_STATE_HOME:
-opencode plugin add ./opencode-free-rotate-dev-0.0.0-private.tgz
-
-# Remove the plugin
-opencode plugin remove ./opencode-free-rotate-dev-0.0.0-private.tgz
+# From this repository's directory, into your OpenCode config:
+mkdir -p ~/.config/opencode/plugins/free-rotate
+cp -R src/ ~/.config/opencode/plugins/free-rotate/
+cp package.json ~/.config/opencode/plugins/free-rotate/
+# Then start OpenCode (or /reload) and pick "Free Rotate" in /models.
 ```
 
-Installation, virtual model registration, selection through `/models`,
-and removal must be tested with an isolated OpenCode environment before
-publication. Existing default models and configuration must not be changed without
-user consent.
+Verified with an isolated OpenCode CLI (`--standalone`, temp `HOME`/`XDG_*`):
+the alias appears in `opencode models` without touching user configuration.
+Remove by deleting the `free-rotate` plugin directory and reloading; state
+files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 
-The packed tarball `opencode-free-rotate-dev-0.0.0-private.tgz` only contains
-the source files listed in `package.json` (`files` array): `src/`, `README.md`,
-`SECURITY.md`, `LICENSE`. Running `npm pack --dry-run` verifies the contents
-only include these safe files.
+## Distribution (Git / npm) — not published
+
+Publishing to GitHub/npm is **not done and not verified**. When you publish,
+prefer a pinned version over `@latest` (auto-update widens the supply chain).
+`opencode plugin add <git-url-or-package>#<version>` is the intended command
+but must be verified after publishing. `package.json` stays `private: true`
+until you decide to publish.
 
 ## Privacy and costs
 
@@ -65,6 +58,9 @@ See [SECURITY.md](SECURITY.md).
 
 ## Development
 
-No verified installable package or complete test suite is present yet. Release
-check: `node test/release-check.mjs`. Passing that check only checks documentation
-and must not be interpreted as a functional or security validation.
+```bash
+npm test        # router, registration, security-regression, install, release checks
+```
+
+Passing tests is not a functional or security validation of a live install;
+see [SECURITY.md](SECURITY.md).
