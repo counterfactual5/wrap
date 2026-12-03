@@ -49,7 +49,7 @@ assert.match(license, /MIT License/, 'LICENSE must contain "MIT License"')
 try {
   const output = execSync('npm pack --dry-run', { cwd: pkgDir, encoding: 'utf8' })
   // npm pack --dry-run 输出 tarball 名称到 stdout
-  assert.match(output, /opencode-free-rotate-dev-0\.0\.0-private/, 'npm pack --dry-run should produce tarball name for this package')
+  assert.match(output, /opencode-free-rotate-0\.1\.0/, 'npm pack --dry-run should produce tarball name for this package')
 } catch (e) {
   // npm pack may not be available; if it fails with a known error, that's acceptable
   if (e.status !== 0 && !e.message.includes('not found') && !e.message.includes('ENOENT')) {
