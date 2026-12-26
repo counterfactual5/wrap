@@ -13,6 +13,19 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
 const { default: plugin, isFreeModel, redactSecrets, resolveXdg } = await import(pluginPath)
 
+// 文件级兜底：整个测试进程的 XDG 状态都指向临时目录，任何未隔离的写入都绝不触碰真实状态。
+for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
+  const dir = path.join(os.tmpdir(), "free-rotate-registration-fileguard", key.toLowerCase())
+  fs.mkdirSync(dir, { recursive: true })
+  process.env[key] = dir
+}
+process.env.HOME = path.join(os.tmpdir(), "free-rotate-registration-fileguard", "home")
+fs.mkdirSync(process.env.HOME, { recursive: true })
+
+// 内部重试（v0.5.0）在测试里默认走"网络错误回退"：桩抛错 → 插件把原响应原样交回，
+// 行为与 v0.4.x 一致；同时杜绝任何真实网络请求。
+globalThis.fetch = async () => { throw new TypeError("fetch failed") }
+
 const NULL_COST = () => [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
 const model = (id, extra = {}) => ({
   id,
@@ -44,7 +57,8 @@ function isolate(t, { config, globalConfig, models = [], transform = "capture" }
   process.env.XDG_CONFIG_HOME = configHome
   process.env.XDG_STATE_HOME = stateHome
 
-  if (config) fs.writeFileSync(path.join(project, ".opencode", "free-rotate.json"), JSON.stringify(config))
+  // 这些用例是按 prefer 策略写的（依赖固定顺序做断言），显式固定，避免随默认策略变化。
+  if (config) fs.writeFileSync(path.join(project, ".opencode", "free-rotate.json"), JSON.stringify({ strategy: "prefer", ...config }))
   if (globalConfig) fs.writeFileSync(path.join(configHome, "opencode", "free-rotate.json"), globalConfig)
 
   t.after(() => {
@@ -171,11 +185,17 @@ test("注册：V2 model.transform 注册 opencode/free-rotate，不修改默认�
   assert.equal(draft.name, "Free Rotate")
   assert.equal(draft.status, "active")
   assert.equal(draft.enabled, true)
-  assert.deepEqual(draft.capabilities, { tools: true, input: ["text", "image"], output: ["text"] })
-  assert.deepEqual(draft.variants, [])
+  // 别名必须声明全部输入类型：宿主按选中模型的能力决定附件能否随请求发送，
+  // 否则 pdf/音视频在插件看到之前就被折成注记。插件自己负责按能力路由与降级。
+  assert.deepEqual(draft.capabilities, { tools: true, input: ["text", "image", "pdf", "audio", "video"], output: ["text"] })
+  assert.deepEqual(draft.variants, [
+    { id: "none", settings: { reasoningEffort: "none" } },
+    { id: "medium", settings: { reasoningEffort: "medium" } },
+    { id: "max", settings: { reasoningEffort: "max" } },
+  ])
   assert.equal(typeof draft.time.released, "number")
   assert.deepEqual(draft.cost, [{ input: 0, output: 0, cache: { read: 0, write: 0 } }])
-  assert.deepEqual(draft.limit, { context: 200_000, output: 32_000 })
+  assert.deepEqual(draft.limit, { context: 1048576, output: 131072 })
   assert.equal(defaultTouched, false)
 
   // provider 不存在时不应创建别名（避免注册到不可用 provider）。
@@ -252,7 +272,6 @@ test("定价：所有已知免费字段必须显式为零，缺失/非零/付费
       delete m.id
       return m
     })(),
-    "inactive": model("x", { status: "deprecated" }),
     "self": model("free-rotate"),
     "excluded": model("x"),
   }
@@ -260,6 +279,48 @@ test("定价：所有已知免费字段必须显式为零，缺失/非零/付费
     const excluded = name === "excluded" ? ["x"] : []
     assert.equal(isFreeModel(candidate, "free-rotate", excluded), false, name)
   }
+})
+
+test("定价：目录状态不是过滤条件，零价的 beta / alpha / deprecated 一视同仁", () => {
+  for (const status of ["active", "beta", "alpha", "deprecated", undefined]) {
+    const candidate = model("x", status === undefined ? {} : { status })
+    assert.equal(isFreeModel(candidate, "free-rotate", []), true, `status=${status ?? "<missing>"}`)
+  }
+})
+
+test("路由：零价的 beta 模型会被选中，429 后冷却并轮换到下一个", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["beta-free", "fallback-free"], retryDelayMs: 5 },
+    models: [
+      model("beta-free", { status: "beta" }),
+      model("fallback-free", { status: "active" }),
+      model("free-rotate"),
+    ],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "beta-route" })
+  assert.equal(first.body.model, "beta-free", "zero-priced beta models are part of the pool")
+
+  await respond(live.hooks, {
+    sessionID: "beta-route",
+    status: 429,
+    body: JSON.stringify({ error: { message: "Free usage limit reached" } }),
+    retryAfter: 3,
+  })
+  const retryEvent = {
+    sessionID: "beta-route",
+    kind: "primary",
+    attempt: 2,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 429, type: "provider.free-limit", message: "Free usage limit reached" },
+  }
+  await live.hooks.retry(retryEvent)
+  assert.deepEqual(retryEvent.decision, { retry: true, delay: 5 }, "429 is retried after cooling the beta model")
+
+  const second = await request(live.hooks, { sessionID: "beta-route" })
+  assert.equal(second.body.model, "fallback-free", "the cooled beta model is skipped on the retry")
+  await respond(live.hooks, { sessionID: "beta-route" })
+  await live.dispose?.()
 })
 
 test("路由：只选显式免费的 opencode 模型，付费/Go/缺价模型不会被选中", async (t) => {

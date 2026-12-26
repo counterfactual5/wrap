@@ -29,6 +29,11 @@ process.env.HOME = fakeHome
 process.env.XDG_CONFIG_HOME = configHome
 process.env.XDG_STATE_HOME = stateHome
 
+// 内部重试（v0.5.0）在测试里默认走"网络错误回退"：桩抛错 → 插件把原响应原样交回，
+// 行为与 v0.4.x 一致；同时杜绝任何真实网络请求。
+globalThis.fetch = async () => { throw new TypeError("fetch failed") }
+
+
 const cfg = {
   autoModelID: "free-rotate",
   shortCooldownMs: 60_000,
@@ -36,7 +41,7 @@ const cfg = {
   retryDelayMs: 7,
   contextReserve: 100,
   catalogTtlMs: 60_000,
-  explore: 0,
+  // 只有一种策略（健康感知轮询）；prefer 只决定同健康档内的顺序。
   prefer: ["alpha-free", "beta-free", "small-free"],
   exclude: ["excluded-free"],
 }
@@ -65,7 +70,6 @@ const models = [
   mkModel("novision-free"),
   mkModel("paid-free", { cost: [{ input: 1, output: 2 }] }),
   mkModel("disabled-free", { enabled: false }),
-  mkModel("inactive-free", { status: "disabled" }),
   mkModel("excluded-free"),
   mkModel("other-proxy", { providerID: "other" }),
   mkModel("free-rotate"),
@@ -136,6 +140,15 @@ const respond = (hooks, { sessionID = "s1", kind = "primary", status = 200, body
 }
 
 const pickOf = (body) => body.model
+// 每个阶段前重置轮询计数（可选连健康记忆一起），使断言的期望值只取决于本阶段的输入。
+const resetRouting = ({ health = false } = {}) => {
+  const file = path.join(dataDir, "free-rotate.round-robin.json")
+  let state = { version: 1, n: 0, okAt: {}, failAt: {} }
+  if (!health) {
+    try { state = { ...JSON.parse(fs.readFileSync(file, "utf8")), n: 0 } } catch {}
+  }
+  fs.writeFileSync(file, JSON.stringify(state))
+}
 
 // ---- 1. 目录过滤 + 粘性 ----
 let live = await start()
@@ -147,6 +160,9 @@ check("粘性: 同会话沿用同一模型", pickOf(rSticky.body) === "alpha-fre
 await respond(live.hooks, { sessionID: "filter-1", status: 200 })
 
 // ---- 2. gzip 请求体 + 能力过滤 ----
+resetRouting({ health: true })
+live.dispose?.()
+live = await start()
 const gz = await requestFor(live.hooks, {
   sessionID: "gzip-1",
   gzip: true,
@@ -175,6 +191,9 @@ check("过滤: 超出上下文的模型被跳过", pickOf(long.body) === "beta-f
 await respond(live.hooks, { sessionID: "long-1", status: 200 })
 
 // ---- 3. 失败冷却 + 跨重启持久化 ----
+resetRouting({ health: true })
+live.dispose?.()
+live = await start()
 const fail = await requestFor(live.hooks, { sessionID: "cool-1", body: { model: "free-rotate", messages: [{ role: "user", content: "hello" }] } })
 check("冷却前: 首选 alpha", pickOf(fail.body) === "alpha-free", pickOf(fail.body))
 await respond(live.hooks, { sessionID: "cool-1", status: 429, body: "FreeUsageLimit", retryAfter: 30 })
@@ -184,12 +203,14 @@ check("冷却: 写入独立文件", persisted.has("alpha-free"))
 check("冷却: FreeUsageLimit 使用 Retry-After", (persisted.get("alpha-free")?.until ?? 0) > Date.now() + 20_000)
 live.dispose?.()
 live = await start() // 模拟重启：内存状态全部重建
+resetRouting()
 const afterRestart = await requestFor(live.hooks, { sessionID: "cool-2" })
 check("重启: 冷却仍然生效", pickOf(afterRestart.body) === "beta-free", pickOf(afterRestart.body))
 check("重启: 冷却理由保留", /FreeUsageLimit/.test(readCooldowns(cooldownFile).get("alpha-free")?.reason ?? ""))
 await respond(live.hooks, { sessionID: "cool-2", status: 200 })
 
 // ---- 4. 重试 hook ----
+resetRouting()
 const retryReq = await requestFor(live.hooks, { sessionID: "retry-1" })
 check("重试前: 选到非冷却模型", pickOf(retryReq.body) === "beta-free", pickOf(retryReq.body))
 const retryEvent = {
