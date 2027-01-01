@@ -22,3 +22,6 @@ public/
 models.local.json
 *.pem
 *.key
+
+# 插件是独立仓库（counterfactual5/opencode-free-rotate），不由本仓库跟踪
+opencode-free-rotate/
